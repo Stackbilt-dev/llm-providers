@@ -254,7 +254,7 @@ describe('NvidiaProvider', () => {
       expect(response.toolCalls?.[0].function.arguments).toBe('{"city":"Paris"}');
     });
 
-    it('should throw ConfigurationError for tools on non-tool-capable model', () => {
+    it('should throw ConfigurationError for tools on non-tool-capable model', async () => {
       const badRequest: LLMRequest = {
         messages: [{ role: 'user', content: 'hello' }],
         model: 'meta/llama2-70b',
@@ -268,7 +268,7 @@ describe('NvidiaProvider', () => {
         }]
       };
 
-      expect(() => provider.generateResponse(badRequest)).rejects.toThrow(ConfigurationError);
+      await expect(provider.generateResponse(badRequest)).rejects.toThrow(ConfigurationError);
     });
 
     it('should add json instruction to system prompt in json_object mode', async () => {

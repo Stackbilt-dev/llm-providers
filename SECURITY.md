@@ -87,7 +87,8 @@ This package undergoes the following automated checks on every commit to `main` 
 | Check | When | Details |
 |-------|------|---------|
 | TypeScript strict mode | Every commit / PR | Zero tolerance for `any` in exported APIs |
-| Full test suite | Every commit / PR | Unit + integration, Node 18 / 20 / 22 matrix |
+| Full test suite | Every commit / PR | Unit + integration, Node 22 / 24 matrix |
+| Node 20 package check | Every commit / PR | The packed package is installed and used on the latest Node 20 (imports, Workers AI call, response cache, streaming, fallback). This covers less than the full test suite, which does not run on Node 20 |
 | `npm audit` | Every commit / PR | Dev dependencies scanned (`--omit=dev` omitted so all surfaces are checked) |
 | `--ignore-scripts` | Every commit / PR | `npm ci --ignore-scripts` prevents install-time script execution from dev dependencies |
 | SHA-pinned Actions | Every commit / PR | All workflow steps reference full commit SHAs, not mutable version tags |
