@@ -4,7 +4,7 @@ Contributions are welcome. Here is how to get started.
 
 ## Setup
 
-The dev tools (vitest 4 and vite 8) need Node 20.19 or later, or 22.12 or later. The published package still supports Node 20.0 and later.
+The dev tools (vitest 5) need Node 22.12 or later in the 22.x line, Node 24, or Node 26 or later. CI runs the test suite on Node 22 and 24. The published package still supports Node 20: CI also builds and packs it on Node 22, then installs it on the latest Node 20 and runs `scripts/package-compat.mjs` against it.
 
 ```bash
 git clone https://github.com/Stackbilt-dev/llm-providers.git
