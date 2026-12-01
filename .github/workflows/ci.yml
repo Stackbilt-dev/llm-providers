@@ -27,8 +27,9 @@ jobs:
       - run: npm run test:worker-import
       - run: npm audit --omit=dev
 
-  # The dev tools need Node 22.12+, but the published package still supports
-  # Node 20. Build and pack on Node 22, then use the packed package on Node 20.
+  # vitest 5 supports Node 22.12+ (22.x), 24 and 26+, but the published package
+  # still supports Node 20. Build and pack on Node 22, then use the packed
+  # package on the latest Node 20.
   package-node-20:
     name: package (20)
     runs-on: ubuntu-latest
