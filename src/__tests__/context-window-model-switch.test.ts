@@ -198,7 +198,7 @@ describe('factory with contextWindowModelSwitch', () => {
     const { llm, fetchMock } = setup({ contextWindowModelSwitch: true });
     const tight = await llm.generateResponse(counted(130_000, { maxTokens: 2_000 }));
     expect(tight.contextWindowSwitch?.to).toBe(NVIDIA_LARGE);
-    // Fits the 1M window as input alone, but not with maxTokens (under 4000, so the use case stays BALANCED).
+    // Fits the 1M window as input alone, but not with maxTokens (the short input still infers BALANCED).
     const none = await llm.generateResponse(counted(1_046_000, { maxTokens: 3_000 }));
     expect(none.contextWindowSwitch).toBeUndefined();
     expect(sentModels(fetchMock)).toEqual([NVIDIA_LARGE, NVIDIA_DEFAULT]);

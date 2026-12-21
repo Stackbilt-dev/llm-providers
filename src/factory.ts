@@ -69,6 +69,10 @@ import {
   getProvidersForCatalogModel,
   modelSupportsBuiltInTools,
   inferUseCaseFromRequest,
+  resolveRequestUseCase,
+  satisfiesRoutingRequirements,
+  unmetPinRequirement,
+  type UseCaseDecision,
   rankModels,
   getExecutableRoutingInfo as describeRouting,
   resolveModelId,
@@ -76,6 +80,7 @@ import {
   type ProviderName,
   type ModelRecommendationUseCase,
 } from './model-catalog.js';
+import { copyRouting, copyRoutingRequirements, explicitRequirements, hasExplicitRequirements } from './utils/routing-input.js';
 import { largerOwnModel, requestedOutputTokens } from './utils/context-window.js';
 import { assertCloudflareDefaultMaxTokens } from './providers/cloudflare-output-limits.js';
 import {
@@ -152,6 +157,8 @@ export interface ProviderFactoryConfig {
   contextWindowPinCheck?: boolean;
   fallbackRules?: FallbackRule[];
   costOptimization?: boolean;
+  /** Minimum routing hint confidence in [0, 1]. Unscored hints count as zero. */
+  routingHintMinConfidence?: number;
   enableCircuitBreaker?: boolean;
   enableRetries?: boolean;
   /** Opt into independent health, exhaustion, cost analytics and reset effects. */
@@ -195,10 +202,20 @@ interface FallbackDecision {
   fallbackModel?: string;
 }
 
+function assertRoutingHintMinConfidence(value: number | undefined): void {
+  if (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 1)) {
+    throw new ConfigurationError('factory', 'routingHintMinConfidence must be between 0 and 1');
+  }
+}
+
 interface ProviderSelectionPlan {
   chain: string[];
   providerModels: Map<string, string>;
-  useCase: ModelRecommendationUseCase;
+  decision: UseCaseDecision;
+  /** The provider serving `request.model`, when one is configured. */
+  pinnedProvider: string | undefined;
+  /** Providers planned with their own structural default model instead of the ranking. */
+  inferredPlans: Set<string>;
   /** Providers to skip with CONTEXT_WINDOW: their planned model can't hold the input. */
   contextSkips: Set<string>;
   /** The pinned provider, when contextWindowPinCheck skipped it (also in contextSkips). */
@@ -417,11 +434,21 @@ function copyRequest(request: LLMRequest, changes: Partial<LLMRequest> = {}): LL
   const result = copyWithFields(request, {
     ...('tenantId' in changes ? {} : { tenantId: request.tenantId }),
     ...('cache' in changes ? {} : { cache: snapshotCache(request.cache) }),
+    routing: copyRouting(request.routing),
+    routingRequirements: copyRoutingRequirements(request.routingRequirements),
     ...('inputTokenCount' in request ? { inputTokenCount: request.inputTokenCount } : {}),
     ...changes,
   });
   carryInputTokenCountMark(request, result);
   return result;
+}
+
+/**
+ * The request as ranked. A pin already settles which model gets the built-in tools,
+ * so they don't limit which providers may stand in for it when it fails.
+ */
+function rankingRequest(request: LLMRequest): LLMRequest {
+  return request.model && request.builtInTools?.length ? copyRequest(request, { builtInTools: undefined }) : request;
 }
 
 /** Removes the count from a copy, without exposing a getter on the caller's class. */
@@ -535,6 +562,7 @@ export class LLMProviderFactory {
     // Checked before any provider is built: an invalid value would otherwise only drop
     // Workers AI and send its traffic to the other providers.
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
+    assertRoutingHintMinConfidence(config.routingHintMinConfidence);
     this.config = config;
     this.logger = config.logger ?? noopLogger;
     this.hooks = guardHooks(config.hooks ?? noopHooks,
@@ -622,6 +650,11 @@ export class LLMProviderFactory {
         preferredProvider: this.config.preferredProvider,
         defaultProvider: this.config.defaultProvider,
         costOptimization: this.config.costOptimization,
+        // Older cache entries used a different classifier even without a hint.
+        routingClassifierVersion: 2,
+        // The hint reaches dispatch only through this. Its source and score would
+        // otherwise split identical requests across entries.
+        routingUseCase: resolveRequestUseCase(rankingRequest(request), this.config).useCase,
         defaultVisionModel: this.config.defaultVisionModel,
         fallbackRules: this.fallbackRules,
         // Undefined when off, so keys for the default config are unchanged.
@@ -1496,7 +1529,7 @@ export class LLMProviderFactory {
    */
   getRecommendedModel(
     request: LLMRequest,
-    useCase: ModelRecommendationUseCase = this.resolveUseCase(request)
+    useCase: ModelRecommendationUseCase = resolveRequestUseCase(request, this.config).useCase
   ): string {
     const ranked = rankModels(useCase, Array.from(this.providers.keys()), {
       request,
@@ -1520,7 +1553,17 @@ export class LLMProviderFactory {
   getRoutingInfo(request: LLMRequest): RoutingInfo {
     request = withResolvedModel(request);
     const plan = this.buildProviderPlan(request);
+    // Preflight skips known schema failures. Dispatch still lets the adapter
+    // produce StructuredOutputUnsupportedError and follows its fallback policy.
+    const schemaSupported = (name: string): boolean => {
+      if (name !== 'cloudflare' || request.response_format?.type !== 'json_schema') return true;
+      if (request.stream) return false;
+      const model = plan.providerModels.get(name);
+      return request.allowStructuredOutputEmulation === true
+        || MODEL_CATALOG.some(entry => entry.provider === name && entry.model === model && entry.capabilities.supportsStructuredOutput);
+    };
     const selected = plan.chain.find(name => this.providers.has(name)
+      && schemaSupported(name)
       && !plan.contextSkips.has(name)
       && !this.resilienceContext.exhaustion.isExhausted(name)
       && (!this.config.enableCircuitBreaker || !this.resilienceContext.circuitBreakers.getBreaker(name).isOpen())
@@ -1532,9 +1575,21 @@ export class LLMProviderFactory {
       throw new NoRouteError();
     }
     const selectedRequest = this.requestForProvider(request, selected, plan.providerModels);
+    // Report the classification that picked this model, not one that lost to a default.
+    const inferred = inferUseCaseFromRequest(rankingRequest(request));
+    let { decision } = plan;
+    if (selected === plan.pinnedProvider) decision = resolveRequestUseCase(request, this.config);
+    else if (plan.inferredPlans.has(selected) && decision.useCase !== inferred) {
+      const { routingHintSource, useCaseSource } = decision;
+      decision = {
+        useCase: inferred, useCaseSource: 'inferred',
+        ...(routingHintSource !== undefined ? { routingHintSource } : {}),
+        ...(useCaseSource === 'hint' ? { routingHintRejected: 'provider_default' as const } : {}),
+      };
+    }
     return describeRouting(selectedRequest, [selected as ProviderName], {
       providerHealth: this.getSelectionHealth(), ledger: this.config.ledger,
-    });
+    }, decision);
   }
 
   /**
@@ -1545,21 +1600,39 @@ export class LLMProviderFactory {
     const chain: string[] = [];
     const providerModels = new Map<string, string>();
     const selectionHealth = this.getSelectionHealth();
-    const useCase = this.resolveUseCase(request);
-    const requiresVision = (request.images?.length ?? 0) > 0;
+    const ranking = rankingRequest(request);
+    const decision = resolveRequestUseCase(ranking, this.config);
+    const { useCase } = decision;
+    const rankedModels = rankModels(useCase, Array.from(this.providers.keys()), {
+      request: ranking,
+      providerHealth: selectionHealth,
+      ledger: this.config.ledger,
+    });
+    const constrained = (ranking.builtInTools?.length ?? 0) > 0 || hasExplicitRequirements(request);
+    const requiresVision = (request.images?.length ?? 0) > 0 || explicitRequirements(request).vision === true;
+    // Capability only: an open breaker or a spent ledger is reported as such when the
+    // provider is skipped, not as a missing capability.
+    const capableModels = constrained ? rankModels(useCase, Array.from(this.providers.keys()), { request: ranking }) : [];
     const canUseProvider = (providerName: string): boolean => {
+      if (constrained && !capableModels.some(entry => entry.provider === providerName)) return false;
       return !requiresVision || this.providerSupportsVision(providerName);
     };
 
     let pinnedProvider: string | undefined;
-    // Providers whose planned model came from getProviderDefaultModel, which uses the
-    // inferred use case rather than resolveUseCase (metadata.useCase, costOptimization).
+    // Use structural defaults unless explicit capabilities require a ranked model.
     const inferredPlans = new Set<string>();
 
     // If specific provider requested, try it first
     if (request.model) {
       const providerForModel = this.getProviderForModel(request.model, request);
-      if (providerForModel && this.providers.has(providerForModel) && canUseProvider(providerForModel)) {
+      // A pin is never swapped for another model over a capability. Its adapter ignores
+      // or rejects built-in tools it lacks; an explicit requirement fails here.
+      const unmet = providerForModel && this.providers.has(providerForModel) ? unmetPinRequirement(
+        MODEL_CATALOG.find(entry => entry.provider === providerForModel && entry.model === request.model), request,
+      ) : undefined;
+      if (unmet) throw new NoRouteError(`Pinned model '${request.model}' does not meet the '${unmet}' routing requirement`);
+      if (providerForModel && this.providers.has(providerForModel)
+        && (!request.images?.length || this.providerSupportsVision(providerForModel))) {
         pinnedProvider = providerForModel;
         chain.push(providerForModel);
         providerModels.set(providerForModel, request.model);
@@ -1576,18 +1649,12 @@ export class LLMProviderFactory {
     if (defaultProvider !== 'auto' && !chain.includes(defaultProvider)) {
       if (this.providers.has(defaultProvider) && canUseProvider(defaultProvider)) {
         chain.push(defaultProvider);
-        if (!request.model) {
+        if (!request.model && !constrained) {
           providerModels.set(defaultProvider, getProviderDefaultModel(defaultProvider, request));
           inferredPlans.add(defaultProvider);
         }
       }
     }
-
-    const rankedModels = rankModels(useCase, Array.from(this.providers.keys()), {
-      request,
-      providerHealth: selectionHealth,
-      ledger: this.config.ledger,
-    });
 
     for (const candidate of rankedModels) {
       if (!canUseProvider(candidate.provider)) continue;
@@ -1606,11 +1673,13 @@ export class LLMProviderFactory {
         chain.push(provider);
       }
       if (!providerModels.has(provider)) {
-        providerModels.set(provider, getProviderDefaultModel(provider, request));
-        inferredPlans.add(provider);
+        const capable = capableModels.find(entry => entry.provider === provider);
+        providerModels.set(provider, capable?.model ?? getProviderDefaultModel(provider, ranking));
+        if (!capable) inferredPlans.add(provider);
       }
     }
 
+    if (constrained && chain.length === 0) throw new NoRouteError('No configured model meets the routing requirements');
     if (requiresVision && chain.length === 0) {
       throw new ConfigurationError('factory', 'No configured providers support image input');
     }
@@ -1658,7 +1727,7 @@ export class LLMProviderFactory {
     if (this.config.contextWindowModelSwitch === true && request.messages !== undefined) {
       const estimatedInputTokens = estimateRequestInputTokens(request);
       const requiredTokens = estimatedInputTokens + requestedOutputTokens(request.maxTokens);
-      const inferredUseCase = inferUseCaseFromRequest(request);
+      const inferredUseCase = inferUseCaseFromRequest(ranking);
       // Only providers that stay in the chain count (allowFallback: false keeps the
       // first alone), and each counts with its model as planned before any switch, so
       // the result doesn't depend on chain order.
@@ -1681,7 +1750,7 @@ export class LLMProviderFactory {
         const planned = providerModels.get(name);
         if (planned === undefined || this.plannedModelFitsContext(name, planned, estimatedInputTokens)) continue;
         const plannedUseCase = inferredPlans.has(name) ? inferredUseCase : useCase;
-        const ranked = rankModels(plannedUseCase, [name], { request });
+        const ranked = rankModels(plannedUseCase, [name], { request: ranking });
         const larger = largerOwnModel(ranked, name, plannedUseCase, requiredTokens, request);
         if (!larger) continue;
         if (
@@ -1770,7 +1839,7 @@ export class LLMProviderFactory {
       chain.splice(1);
     }
 
-    return { chain, providerModels, useCase, contextSkips, pinContextSkip, pinOverflow, modelSwitches };
+    return { chain, providerModels, decision, pinnedProvider, inferredPlans, contextSkips, pinContextSkip, pinOverflow, modelSwitches };
   }
 
   /**
@@ -2098,6 +2167,7 @@ export class LLMProviderFactory {
    */
   updateConfig(config: Partial<ProviderFactoryConfig>): void {
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
+    assertRoutingHintMinConfidence(config.routingHintMinConfidence);
     this.config = { ...this.config, ...config };
 
     if ('resilienceContext' in config || 'stateScope' in config) {
@@ -2429,31 +2499,6 @@ export class LLMProviderFactory {
     return health;
   }
 
-  private resolveUseCase(request: LLMRequest): ModelRecommendationUseCase {
-    const metadataUseCase = request.metadata?.useCase;
-    if (typeof metadataUseCase === 'string') {
-      const normalized = metadataUseCase.toUpperCase();
-      if (
-        normalized === 'COST_EFFECTIVE' ||
-        normalized === 'HIGH_PERFORMANCE' ||
-        normalized === 'BALANCED' ||
-        normalized === 'TOOL_CALLING' ||
-        normalized === 'LONG_CONTEXT' ||
-        normalized === 'VISION' ||
-        normalized === 'RESEARCH'
-      ) {
-        return normalized;
-      }
-    }
-
-    const inferredUseCase = inferUseCaseFromRequest(request);
-    if (this.config.costOptimization && inferredUseCase === 'BALANCED') {
-      return 'COST_EFFECTIVE';
-    }
-
-    return inferredUseCase;
-  }
-
   private async getSingleProviderBalance(providerName: string): Promise<ProviderBalance> {
     const ledgerBalance = this.getLedgerBalance(providerName);
     if (ledgerBalance) {
@@ -2567,6 +2612,13 @@ export class LLMProviderFactory {
       return;
     }
 
+    const ranking = rankingRequest(request);
+    if (ranking.builtInTools?.length || hasExplicitRequirements(ranking)) {
+      const model = decision.fallbackModel ?? providerModels.get(targetProvider);
+      const entry = model && MODEL_CATALOG.find(candidate =>
+        candidate.provider === targetProvider && candidate.model === resolveModelId(model));
+      if (!satisfiesRoutingRequirements(entry || undefined, ranking)) return;
+    }
     if (decision.fallbackModel) {
       providerModels.set(targetProvider, decision.fallbackModel);
     }

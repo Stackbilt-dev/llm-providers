@@ -212,6 +212,13 @@ describe('LLMProviders.fromEnv', () => {
     expect(providers.getAvailableProviders()).toContain('anthropic');
   });
 
+  it('should apply routingHintMinConfidence override', () => {
+    const providers = LLMProviders.fromEnv({ ANTHROPIC_API_KEY: 'sk-ant-test' }, { routingHintMinConfidence: 0.9 });
+    expect(providers.getRoutingInfo({
+      messages: [{ role: 'user', content: 'hi' }], routing: { workload: 'research', confidence: 0.5 },
+    }).routingHintRejected).toBe('low_confidence');
+  });
+
   it('should apply costOptimization override', () => {
     const providers = LLMProviders.fromEnv(
       { OPENAI_API_KEY: 'sk-test' },

@@ -52,7 +52,9 @@ export async function deriveResponseCacheKey(
   if (request.cache?.strategy === 'off' || request.cache?.strategy === 'provider-prefix') return undefined;
   try {
     if (hasOpaqueFields(request)) return undefined;
-    const { requestId, gatewayMetadata, cache, tenantId, ...semanticRequest } = request;
+    // The caller passes the resolved use case in `routing`, so the raw hint (with its
+    // label and score) stays out of the identity.
+    const { requestId, gatewayMetadata, cache, tenantId, routing: _hint, ...semanticRequest } = request;
     if (gatewayMetadata && hasOpaqueFields(gatewayMetadata)) return undefined;
     // Custom gateway metadata may influence routing; exclude only tracing/cache controls.
     const identity = stableJson({
