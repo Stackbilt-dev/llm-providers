@@ -404,6 +404,19 @@ function cacheObservabilityForResponse(
   return Object.keys(cache).length > 0 ? cache : undefined;
 }
 
+function warnCacheFailure(logger: Logger, message: string): void {
+  try {
+    logger.warn(`[LLMProviderFactory] ${message}`);
+  } catch { /* Logging must not alter dispatch or reject a background write. */ }
+}
+
+// Object spread alone drops non-enumerable properties and prototype accessors.
+// Read tenant and cache policy explicitly before transforming the request.
+function copyRequest(request: LLMRequest, changes: Partial<LLMRequest>): LLMRequest {
+  const { tenantId, cache, ...fields } = request;
+  return { ...fields, tenantId, cache, ...changes };
+}
+
 /**
  * Quota checks, hooks, cache keys and planning all see the vendor wire ID, so a
  * previously published invalid ID is checked and recorded under the same model (#112).
@@ -414,7 +427,7 @@ function withResolvedModel(request: LLMRequest): LLMRequest {
   if (!request.model) return request;
   const model = resolveModelId(request.model);
   if (model === request.model) return request;
-  const resolved = { ...request, model };
+  const resolved = copyRequest(request, { model });
   carryInputTokenCountMark(request, resolved);
   return resolved;
 }
@@ -659,12 +672,13 @@ export class LLMProviderFactory {
             factory: {
               status: 'error',
               key: responseCacheKey,
-              error: (err as Error).message,
+              // Parser and adapter errors can quote the cache value.
+              error: 'Response cache read failed',
             }
           },
           timestamp: Date.now(),
         });
-        this.logger.warn('[LLMProviderFactory] Response cache get failed, proceeding without cache:', (err as Error).message);
+        warnCacheFailure(this.logger, 'Response cache read failed, proceeding without cache');
       }
     }
 
@@ -914,16 +928,21 @@ export class LLMProviderFactory {
         // echoing an unknown effort from an untyped caller); it would miss forever.
         if (this.config.responseCache && responseCacheKey !== undefined) {
           if (isCachedResponse(response as unknown)) {
-            this.config.responseCache.put(
-              responseCacheKey!,
-              JSON.stringify(response),
-              this.config.responseCacheDefaultTtl
-            ).catch((err: unknown) => {
-              this.logger.warn('[LLMProviderFactory] Response cache put failed:', (err as Error).message);
-            });
+            // A synchronous adapter/serialization failure must not trigger
+            // fallback after a successful provider call.
+            const onWriteError = () => warnCacheFailure(this.logger, 'Response cache write failed');
+            try {
+              this.config.responseCache.put(
+                responseCacheKey,
+                JSON.stringify(response),
+                this.config.responseCacheDefaultTtl
+              ).catch(onWriteError);
+            } catch {
+              onWriteError();
+            }
           } else {
             const error = 'Response envelope is not cacheable';
-            this.logger.warn(`[LLMProviderFactory] ${error}; skipping cache write`);
+            warnCacheFailure(this.logger, `${error}, skipping cache write`);
             try {
               this.hooks.onCache?.({
                 provider: providerName,
@@ -1044,7 +1063,7 @@ export class LLMProviderFactory {
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
     request = withResolvedModel(request);
-    const planRequest: LLMRequest = { ...request, stream: true };
+    const planRequest = copyRequest(request, { stream: true });
     carryInputTokenCountMark(request, planRequest);
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
@@ -1191,7 +1210,7 @@ export class LLMProviderFactory {
       // count plus an estimate of only the appended messages.
       // A sum past the safe-integer range drops the count rather than throwing
       // after earlier iterations were billed.
-      const iterationRequest: LLMRequest = { ...request, messages };
+      const iterationRequest = copyRequest(request, { messages });
       if (iteration > 0 && request.inputTokenCount !== undefined) {
         const appended = messages.slice(request.messages.length);
         const count = addToInputTokenCount(request.inputTokenCount, estimateRequestInputTokens({ messages: appended }));
@@ -1334,15 +1353,14 @@ export class LLMProviderFactory {
           systemPrompt,
           seed: options.seed
         }
-      : {
-          ...input,
+      : copyRequest(input, {
           model: options.model ?? input.model,
           temperature: options.temperature ?? input.temperature ?? 0,
           maxTokens: options.maxTokens ?? input.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt: options.systemPrompt ?? input.systemPrompt ?? systemPrompt,
           seed: options.seed ?? input.seed
-        };
+        });
     // The caller's count can't include a system prompt classify supplies (it may
     // hold the whole JSON schema), so add an estimate of it. Replacing the
     // caller's own prompt still adds, which can only overcount.
@@ -2495,7 +2513,7 @@ export class LLMProviderFactory {
       return request;
     }
 
-    return { ...request, model };
+    return copyRequest(request, { model });
   }
 
   private applyFallbackDecision(

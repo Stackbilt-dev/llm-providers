@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LLMProviderFactory } from '../factory';
 import { QuotaDeniedError, QuotaExceededError } from '../index';
 import { CloudflareProvider } from '../providers/cloudflare';
+import { AnthropicProvider } from '../providers/anthropic';
 import { defaultCircuitBreakerManager } from '../utils/circuit-breaker';
 import { defaultExhaustionRegistry } from '../utils/exhaustion';
 import { deriveResponseCacheKey } from '../utils/response-cache';
@@ -96,6 +97,40 @@ describe('response cache isolation', () => {
     expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(3);
   });
 
+  it.each(['direct', 'tools', 'classify'] as const)('scopes non-enumerable tenants on %s requests', async mode => {
+    const { factory, cache } = setup();
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockResolvedValue({ ...response, message: '{}' });
+    for (const tenantId of ['a', 'b']) {
+      const input = Object.defineProperty({ ...request, cache: { key: 'shared' } }, 'tenantId', {
+        value: tenantId, enumerable: false,
+      });
+      if (mode === 'direct') await factory.generateResponse(input);
+      else if (mode === 'tools') await factory.generateResponseWithTools(input, vi.fn());
+      else await factory.classify(input);
+    }
+    expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(2);
+    expect(new Set(cache.get.mock.calls.map(([key]) => key)).size).toBe(2);
+  });
+
+  it('keeps inherited tenant and cache controls through model ID correction', async () => {
+    const { factory, cache } = setup({ anthropic: { apiKey: 'test' } });
+    const generate = vi.spyOn(AnthropicProvider.prototype, 'generateResponse').mockResolvedValue({
+      ...response, provider: 'anthropic', model: 'claude-opus-4-6',
+    });
+    class Input {
+      model = 'claude-opus-4-6-20250618';
+      messages = request.messages;
+      get tenantId() { return 'private-tenant'; }
+      get cache() { return { strategy: 'off' as const }; }
+    }
+    await factory.generateResponse(new Input());
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({
+      model: 'claude-opus-4-6', tenantId: 'private-tenant',
+    }));
+  });
+
   it('separates factory namespaces and transport/account options', async () => {
     const { factory, cache } = setup({ responseCacheNamespace: 'app-a' });
     await factory.generateResponse(request);
@@ -134,6 +169,23 @@ describe('response cache isolation', () => {
     await factory.generateResponse({ ...request, metadata });
     expect(cache.get).not.toHaveBeenCalled();
     expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it.each(['get', 'put', 'sync put'] as const)('keeps %s errors private and returns fresh output', async failure => {
+    const warn = vi.fn(() => { throw new Error('logger unavailable'); });
+    const onCache = vi.fn();
+    const { factory, cache } = setup({
+      hooks: { onCache },
+      logger: { warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() },
+    });
+    const error = new Error('Private prompt');
+    if (failure === 'get') cache.get.mockRejectedValueOnce(error);
+    if (failure === 'put') cache.put.mockRejectedValueOnce(error);
+    if (failure === 'sync put') cache.put.mockImplementationOnce(() => { throw error; });
+    expect((await factory.generateResponse(request)).message).toBe('fresh answer');
+    expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+    expect(JSON.stringify([warn.mock.calls, onCache.mock.calls])).not.toContain('Private prompt');
   });
 
   it('reports a bypass event when the request identity is not cacheable', async () => {

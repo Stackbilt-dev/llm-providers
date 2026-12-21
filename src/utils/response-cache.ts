@@ -32,12 +32,14 @@ export async function deriveResponseCacheKey(
 ): Promise<string | undefined> {
   if (request.cache?.strategy === 'off' || request.cache?.strategy === 'provider-prefix') return undefined;
   try {
-    const { requestId, gatewayMetadata, cache, ...semanticRequest } = request;
+    const { requestId, gatewayMetadata, cache, tenantId, ...semanticRequest } = request;
     // Custom gateway metadata may influence routing; exclude only tracing/cache controls.
     const identity = stableJson({
       // v3 (1.25.0): entries from earlier versions lack providerContent, so they
       // are not reused.
-      version: 3, namespace, routing, request: semanticRequest,
+      // Hash the tenant independently. Old entries may have lost a tenant
+      // getter in the spread and landed in the anonymous namespace.
+      version: 3, namespace, routing, tenantId: tenantId ?? null, request: semanticRequest,
       callerKey: cache?.key ?? null,
       gatewayCustomMetadata: gatewayMetadata?.customMetadata ?? null,
     });

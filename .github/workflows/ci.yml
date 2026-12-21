@@ -25,6 +25,7 @@ jobs:
       - run: npm test
       - run: npm run test:package
       - run: npm run test:worker-import
+      - run: npm run test:worker-cache
       - run: npm audit --omit=dev
 
   # vitest 5 supports Node 22.12+ (22.x), 24 and 26+, but the published package

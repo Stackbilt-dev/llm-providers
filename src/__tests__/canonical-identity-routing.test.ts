@@ -9,6 +9,15 @@ afterEach(() => vi.restoreAllMocks());
 const messages = [{ role: 'user' as const, content: 'hello' }];
 
 describe('explicit normalization boundaries', () => {
+  it('preserves accessor-backed tenant and cache policy through canonical normalization', () => {
+    class Scope {
+      get tenantId() { return 'tenant'; }
+      get cache() { return { strategy: 'off' as const }; }
+    }
+    const normalized = normalizeCanonicalRequest({ messages, metadata: new Scope() });
+    expect(canonicalToLLMRequest(normalized)).toMatchObject({ tenantId: 'tenant', cache: { strategy: 'off' } });
+  });
+
   it('preserves canonical identity and cache hints on minimal metadata-only input', () => {
     const request = { messages, metadata: {
       tenantId: 'tenant', requestId: 'request', cache: { strategy: 'off' as const }, custom: { trace: 'id' },

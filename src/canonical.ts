@@ -318,6 +318,8 @@ export function normalizeCanonicalRequest(request: CanonicalLLMRequest): Canonic
     providerOptions: copyProviderOptions(request.providerOptions),
     metadata: request.metadata ? {
       ...request.metadata,
+      tenantId: request.metadata.tenantId,
+      cache: request.metadata.cache,
       custom: copyRecord(request.metadata.custom),
     } : undefined,
   };
