@@ -55,6 +55,7 @@ import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse } from './utils/response-cache.js';
+import { copyWithFields, snapshotCache } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -410,11 +411,17 @@ function warnCacheFailure(logger: Logger, message: string): void {
   } catch { /* Logging must not alter dispatch or reject a background write. */ }
 }
 
-// Object spread alone drops non-enumerable properties and prototype accessors.
-// Read tenant and cache policy explicitly before transforming the request.
-function copyRequest(request: LLMRequest, changes: Partial<LLMRequest>): LLMRequest {
-  const { tenantId, cache, ...fields } = request;
-  return { ...fields, tenantId, cache, ...changes };
+// Snapshot the caller's scope before any await. Quota admission, cache identity,
+// telemetry and every tool turn must see the same tenant and cache policy.
+function copyRequest(request: LLMRequest, changes: Partial<LLMRequest> = {}): LLMRequest {
+  const result = copyWithFields(request, {
+    tenantId: request.tenantId,
+    cache: snapshotCache(request.cache),
+    ...('inputTokenCount' in request ? { inputTokenCount: request.inputTokenCount } : {}),
+    ...changes,
+  });
+  carryInputTokenCountMark(request, result);
+  return result;
 }
 
 /**
@@ -422,13 +429,10 @@ function copyRequest(request: LLMRequest, changes: Partial<LLMRequest>): LLMRequ
  * previously published invalid ID is checked and recorded under the same model (#112).
  */
 function withResolvedModel(request: LLMRequest): LLMRequest {
-  // Checked at entry so a bad value fails before the cache or any provider.
-  assertInputTokenCount(request.inputTokenCount);
-  if (!request.model) return request;
-  const model = resolveModelId(request.model);
-  if (model === request.model) return request;
-  const resolved = copyRequest(request, { model });
-  carryInputTokenCountMark(request, resolved);
+  const model = request.model;
+  const resolved = copyRequest(request, model ? { model: resolveModelId(model) } : {});
+  // Check the same value used by routing, before the cache or any provider.
+  assertInputTokenCount(resolved.inputTokenCount);
   return resolved;
 }
 
@@ -1064,7 +1068,6 @@ export class LLMProviderFactory {
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
     request = withResolvedModel(request);
     const planRequest = copyRequest(request, { stream: true });
-    carryInputTokenCountMark(request, planRequest);
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
     const providerModels = selectionPlan.providerModels;
@@ -1179,6 +1182,7 @@ export class LLMProviderFactory {
     toolExecutor: ToolExecutor,
     opts: ToolLoopOptions = {}
   ): Promise<LLMResponse> {
+    request = copyRequest(request);
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
     let messages = [...request.messages];

@@ -13,6 +13,7 @@ import type {
   ProviderContent,
 } from './types.js';
 import { copyProviderContent } from './utils/provider-content.js';
+import { copyWithFields, snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -204,7 +205,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
       requestId: request.requestId,
       tenantId: request.tenantId,
       gateway: request.gatewayMetadata,
-      cache: request.cache,
+      cache: snapshotCache(request.cache),
       custom: legacyMetadata,
     },
   };
@@ -214,7 +215,8 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
 }
 
 export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest {
-  const customMetadata = copyRecord(request.metadata?.custom) ?? {};
+  const metadata = request.metadata;
+  const customMetadata = copyRecord(metadata?.custom) ?? {};
   if (request.workload && customMetadata.useCase === undefined) {
     customMetadata.useCase = request.workload;
   }
@@ -232,10 +234,10 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     toolChoice: canonicalToolModeToLegacy(request.toolMode),
     response_format: canonicalOutputToLegacy(request.output),
     images: request.media?.map(mediaPartToImage),
-    tenantId: request.metadata?.tenantId,
-    requestId: request.metadata?.requestId,
-    gatewayMetadata: request.metadata?.gateway,
-    cache: request.metadata?.cache,
+    tenantId: metadata?.tenantId,
+    requestId: metadata?.requestId,
+    gatewayMetadata: metadata?.gateway,
+    cache: snapshotCache(metadata?.cache),
     metadata: Object.keys(customMetadata).length > 0 ? customMetadata : undefined,
   };
   if (request.inputTokenCount !== undefined) legacy.inputTokenCount = request.inputTokenCount;
@@ -306,8 +308,8 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
 
 /** Explicit canonical boundary, including messages + metadata-only requests. */
 export function normalizeCanonicalRequest(request: CanonicalLLMRequest): CanonicalLLMRequest {
-  return {
-    ...request,
+  const metadata = request.metadata;
+  return copyWithFields(request, {
     messages: request.messages.map(copyMessage),
     sampling: request.sampling ? { ...request.sampling } : undefined,
     tools: request.tools?.map(copyTool),
@@ -316,13 +318,12 @@ export function normalizeCanonicalRequest(request: CanonicalLLMRequest): Canonic
     media: request.media?.map(part => ({ ...part })),
     requirements: request.requirements ? { ...request.requirements } : undefined,
     providerOptions: copyProviderOptions(request.providerOptions),
-    metadata: request.metadata ? {
-      ...request.metadata,
-      tenantId: request.metadata.tenantId,
-      cache: request.metadata.cache,
-      custom: copyRecord(request.metadata.custom),
-    } : undefined,
-  };
+    metadata: metadata ? copyWithFields(metadata, {
+      tenantId: metadata.tenantId,
+      cache: snapshotCache(metadata.cache),
+      custom: copyRecord(metadata.custom),
+    }) : undefined,
+  });
 }
 
 function normalizeOutputFormat(format: LLMRequest['response_format'] | undefined): CanonicalOutputFormat {

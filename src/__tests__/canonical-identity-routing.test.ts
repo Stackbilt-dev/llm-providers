@@ -9,6 +9,24 @@ afterEach(() => vi.restoreAllMocks());
 const messages = [{ role: 'user' as const, content: 'hello' }];
 
 describe('explicit normalization boundaries', () => {
+  it('takes a single snapshot of canonical metadata and nested cache hints', () => {
+    let metadataReads = 0, tenantReads = 0, strategyReads = 0;
+    const input = {
+      messages,
+      get metadata() {
+        metadataReads++;
+        return {
+          get tenantId() { return tenantReads++ ? 'b' : 'a'; },
+          cache: { get strategy() { return strategyReads++ ? 'response' as const : 'off' as const; } },
+        };
+      },
+    };
+    const canonical = normalizeCanonicalRequest(input);
+    expect(canonical.metadata?.cache?.strategy).toBe('off');
+    expect(canonicalToLLMRequest(canonical)).toMatchObject({ tenantId: 'a', cache: { strategy: 'off' } });
+    expect([metadataReads, tenantReads, strategyReads]).toEqual([1, 1, 1]);
+  });
+
   it('preserves accessor-backed tenant and cache policy through canonical normalization', () => {
     class Scope {
       get tenantId() { return 'tenant'; }

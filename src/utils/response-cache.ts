@@ -1,17 +1,28 @@
 import { isValidProviderContent } from './provider-content.js';
 import type { LLMRequest, LLMResponse } from '../types.js';
 
+// Hidden fields can affect dispatch while disappearing from JSON. Getters can
+// return different values after the cache lookup. Skip such identities.
+function hasOpaqueFields(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  const array = Array.isArray(value);
+  if (array && prototype !== Array.prototype) return true;
+  if (!array && prototype !== Object.prototype && prototype !== null) return true;
+  return Reflect.ownKeys(value).some(key => {
+    if (typeof key === 'symbol') return true;
+    if (array && key === 'length') return false;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return !descriptor?.enumerable || !('value' in descriptor);
+  });
+}
+
 // Reject values JSON would silently omit/coerce, rather than aliasing requests.
 function stableJson(value: unknown, ancestors = new Set<object>()): string {
   if (value === null) return 'null';
   if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
   if (typeof value !== 'object' || ancestors.has(value)) throw new Error('Non-JSON cache identity');
-  const prototype = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
-    throw new Error('Non-JSON cache identity');
-  }
-  if (Object.getOwnPropertySymbols(value).length) throw new Error('Non-JSON cache identity');
+  if (hasOpaqueFields(value)) throw new Error('Non-JSON cache identity');
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
@@ -32,6 +43,7 @@ export async function deriveResponseCacheKey(
 ): Promise<string | undefined> {
   if (request.cache?.strategy === 'off' || request.cache?.strategy === 'provider-prefix') return undefined;
   try {
+    if (hasOpaqueFields(request)) return undefined;
     const { requestId, gatewayMetadata, cache, tenantId, ...semanticRequest } = request;
     // Custom gateway metadata may influence routing; exclude only tracing/cache controls.
     const identity = stableJson({

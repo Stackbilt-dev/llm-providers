@@ -38,6 +38,65 @@ beforeEach(() => {
 });
 
 describe('response cache isolation', () => {
+  it('uses the same tenant for the key, quota admission and cache hooks', async () => {
+    const check = vi.fn().mockResolvedValue({ allowed: true });
+    const onCache = vi.fn();
+    const { factory } = setup({ quotaHook: { check, record: vi.fn(async () => {}) }, hooks: { onCache } });
+    await factory.generateResponse(request);
+    check.mockImplementation(async ({ tenantId }) => ({ allowed: tenantId === 'tenant-b' }));
+    onCache.mockClear();
+    let reads = 0;
+    const changing = {
+      ...request,
+      get tenantId() { return reads++ ? 'tenant-b' : 'tenant-a'; },
+    };
+    await expect(factory.generateResponse(changing)).rejects.toBeInstanceOf(QuotaDeniedError);
+    expect(reads).toBe(1);
+    expect(check).toHaveBeenLastCalledWith(expect.objectContaining({ tenantId: 'tenant-a', estimatedCost: 0 }));
+    expect(onCache).not.toHaveBeenCalled();
+    expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(1);
+  });
+
+  it('snapshots the tenant and cache strategy before the first tool turn', async () => {
+    const { factory, cache } = setup();
+    const generate = vi.mocked(CloudflareProvider.prototype.generateResponse);
+    generate.mockResolvedValueOnce({ ...response, toolCalls: [
+      { type: 'function', id: '1', function: { name: 'lookup', arguments: '{}' } },
+    ] });
+    let tenants = 0, caches = 0, strategies = 0;
+    const input = {
+      ...request,
+      get tenantId() { return tenants++ ? 'b' : 'a'; },
+      get cache() {
+        caches++;
+        return { get strategy() { return strategies++ ? 'response' as const : 'off' as const; } };
+      },
+    };
+    await factory.generateResponseWithTools(input, { execute: vi.fn().mockResolvedValue('ok') });
+    expect(generate.mock.calls.map(([r]) => [r.tenantId, r.cache?.strategy])).toEqual([['a', 'off'], ['a', 'off']]);
+    expect([tenants, caches, strategies]).toEqual([1, 1, 1]);
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it('keeps hidden system prompts on dispatch and never aliases them', async () => {
+    const { factory } = setup();
+    const generate = vi.mocked(CloudflareProvider.prototype.generateResponse);
+    for (const value of ['alpha', 'beta']) {
+      const input = Object.defineProperty({ ...request }, 'systemPrompt', { value });
+      await factory.generateResponse(input);
+    }
+    expect(generate.mock.calls.map(([r]) => r.systemPrompt)).toEqual(['alpha', 'beta']);
+  });
+
+  it('does not cache messages whose contents are hidden from JSON', async () => {
+    const { factory, cache } = setup();
+    const message = Object.defineProperty({ ...request.messages[0] }, 'content', { value: 'hidden', enumerable: false });
+    await factory.generateResponse({ ...request, messages: [message] });
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
   it.each([
     { tenantId: 'tenant-b' }, { systemPrompt: 'new system' },
     { tools: [{ type: 'function', function: { name: 'tool', description: 'desc', parameters: { type: 'object', properties: {} } } }] },

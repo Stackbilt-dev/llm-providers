@@ -966,7 +966,9 @@ const llm = new LLMProviderFactory({
 });
 ```
 
-Factory response caching is opt-in through `responseCache`. Keys are versioned SHA-256 hashes of the semantic request, including tenant, system instructions, tools, images, sampling, metadata, provider transport options, and routing policy. Set `responseCacheNamespace` to separate applications, AI bindings, and policy revisions sharing a store. Custom `cache.key` values remain scoped by tenant and namespace. The factory hashes `tenantId` separately to include getters and non-enumerable properties. This changes the digest under the existing `llmp:v3:` prefix, so the cache starts cold after upgrading.
+Factory response caching is opt-in through `responseCache`. Keys are versioned SHA-256 hashes of the semantic request, including tenant, system instructions, tools, images, sampling, metadata, provider transport options, and routing policy. Set `responseCacheNamespace` to separate applications, AI bindings, and policy revisions sharing a store. Custom `cache.key` values remain scoped by tenant and namespace.
+
+The factory reads `tenantId` and cache hints once per operation, including across tool turns. It hashes the tenant separately to include getters and non-enumerable properties. This changes the digest under the existing `llmp:v3:` prefix, so the cache starts cold after upgrading. Use plain data objects for cacheable inputs. Other hidden fields, accessors or custom prototypes can cause the factory to bypass caching.
 
 `cache.strategy: 'off'` and `'provider-prefix'` bypass factory reads and writes; `'response'` and `'both'` enable them when an adapter is configured. Without a strategy, the configured adapter retains its default behavior. Circular or non-JSON metadata bypasses response caching. Request IDs and gateway tracing/cache controls are excluded from identity; custom gateway metadata is included conservatively.
 
