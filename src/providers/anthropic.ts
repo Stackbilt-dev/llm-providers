@@ -281,7 +281,7 @@ export class AnthropicProvider extends BaseProvider {
           formatted.content = restored;
         }
 
-        return formatted;
+        return this.withGatewayCacheStatus(formatted, httpResponse);
       }, options);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
@@ -492,8 +492,7 @@ export class AnthropicProvider extends BaseProvider {
       'x-api-key': this.apiKey,
       'anthropic-version': this.version,
       'Content-Type': 'application/json',
-      ...this.getAIGatewayHeaders(request),
-      ...this.getCfGatewayHeaders(request)
+      ...this.getAIGatewayHeaders(request)
     };
 
     const options: RequestInit = {

@@ -42,7 +42,7 @@ export interface CfGatewayResolvedState {
 
 /**
  * Resolve a provider base URL from explicit override / cfGateway / default.
- * Precedence: explicit `baseUrl` wins (cfGatewayActive=false); else derive from
+ * Precedence: explicit `baseUrl` wins, including a manually configured Gateway URL. Else derive from
  * `cfGateway`; else fall back to `defaultBaseUrl`. Throws synchronously when
  * `cfGateway` is supplied with an empty `accountId` or `gatewayId`.
  */
@@ -56,7 +56,17 @@ export function resolveCfGateway(args: {
   const { provider, baseUrl, cfGateway, suffix, defaultBaseUrl } = args;
 
   if (baseUrl) {
-    return { resolvedBaseUrl: baseUrl, cfGatewayActive: false };
+    // Trust only the Gateway origin. A hostname in a path, query, or userinfo
+    // must never opt an unrelated provider into receiving tenant metadata.
+    let cfGatewayActive = false;
+    try {
+      const url = new URL(baseUrl);
+      cfGatewayActive = url.protocol === 'https:' && url.host === 'gateway.ai.cloudflare.com'
+        && !url.username && !url.password;
+    } catch {
+      // Preserve the existing fetch-time error for invalid explicit URLs.
+    }
+    return { resolvedBaseUrl: baseUrl, cfGatewayActive };
   }
 
   if (cfGateway) {
@@ -85,9 +95,8 @@ export abstract class BaseProvider implements LLMProvider {
 
   protected config: ProviderConfig;
   /**
-   * True when this provider derived its base URL from `cfGateway` (no explicit
-   * `baseUrl` override). Gates injection of cf-aig-* headers in makeRequest.
-   * Set by each provider constructor via {@link resolveCfGateway}.
+   * Bound to the actual HTTP endpoint in the constructor via {@link resolveCfGateway}.
+   * updateConfig() changes options but does not change the adapter's endpoint.
    */
   protected cfGatewayActive = false;
   protected logger: Logger;
@@ -184,6 +193,8 @@ export abstract class BaseProvider implements LLMProvider {
     try {
       const response = await fetch(url, {
         ...options,
+        // Custom metadata headers could otherwise follow a cross-origin redirect.
+        ...(this.cfGatewayActive ? { redirect: 'error' as const } : {}),
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
@@ -436,14 +447,23 @@ export abstract class BaseProvider implements LLMProvider {
     }
   }
 
+  protected withGatewayCacheStatus(response: LLMResponse, httpResponse: Response): LLMResponse {
+    if (!this.cfGatewayActive) return response;
+    const status = httpResponse.headers?.get('cf-aig-cache-status')?.trim().toUpperCase();
+    if (status !== 'HIT' && status !== 'MISS') return response;
+    return {
+      ...response,
+      metadata: { ...response.metadata, aiGatewayCacheStatus: status },
+      cache: { ...response.cache, aiGateway: { ...response.cache?.aiGateway, status } },
+    };
+  }
+
   protected getAIGatewayHeaders(request?: LLMRequest): Record<string, string> {
-    const baseUrl = typeof this.config.baseUrl === 'string' ? this.config.baseUrl : '';
-    const isGateway = this.cfGatewayActive || baseUrl.includes('gateway.ai.cloudflare.com');
-    if (!isGateway || !request?.gatewayMetadata) {
+    if (!this.cfGatewayActive || !request?.gatewayMetadata) {
       return {};
     }
 
-    const headers: Record<string, string> = {};
+    const headers = this.getCfGatewayHeaders(request);
     const metadata = {
       ...(request.gatewayMetadata.customMetadata ?? {}),
       ...(request.gatewayMetadata.requestId ? { requestId: request.gatewayMetadata.requestId } : {}),
@@ -454,22 +474,12 @@ export abstract class BaseProvider implements LLMProvider {
     if (Object.keys(metadata).length > 0) {
       headers['cf-aig-metadata'] = JSON.stringify(metadata);
     }
-    if (request.gatewayMetadata.cacheKey) {
-      headers['cf-aig-cache-key'] = request.gatewayMetadata.cacheKey;
-    }
-    if (typeof request.gatewayMetadata.cacheTtl === 'number') {
-      headers['cf-aig-cache-ttl'] = String(request.gatewayMetadata.cacheTtl);
-    }
-    if (typeof request.gatewayMetadata.skipCache === 'boolean') {
-      headers['cf-aig-skip-cache'] = String(request.gatewayMetadata.skipCache);
-    }
 
     return headers;
   }
 
   /**
-   * cf-aig-* headers injected when this provider was configured via `cfGateway`
-   * (cfGatewayActive). Derived from `request.gatewayMetadata`; each header is
+   * Cache controls for the Gateway endpoint. Derived from `request.gatewayMetadata`; each header is
    * only present when its source field is defined.
    */
   protected getCfGatewayHeaders(request?: LLMRequest): Record<string, string> {
