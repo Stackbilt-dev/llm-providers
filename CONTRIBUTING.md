@@ -14,6 +14,8 @@ npm install --ignore-scripts
 
 ## Development
 
+Run `./scripts/ci-local.sh` in Bash (Git Bash on Windows) for the CI test job on your current Node version. It reinstalls dependencies with `npm ci --ignore-scripts`, then runs typechecking, tests, package and Worker checks, and a production dependency audit. It stops on the first failure. GitHub Actions runs the full Node matrix and the separate Node 20 compatibility job.
+
 For the current uncommitted implementation checkpoint, issue status, validation evidence and remaining work, read [the issue sweep checkpoint](docs/maintenance/issue-sweep.md). Historical issue exports and archive-upload status are not the active work queue.
 
 ```bash
