@@ -33,8 +33,8 @@ const OPENAI_RESPONSE_SCHEMA: SchemaField[] = [
       shape: [
         { path: 'message', type: 'object' },
         { path: 'message.content', type: 'string-or-null', optional: true },
-        { path: 'message.reasoning', type: 'string', optional: true },
-        { path: 'message.reasoning_content', type: 'string', optional: true },
+        { path: 'message.reasoning', type: 'string-or-null', optional: true },
+        { path: 'message.reasoning_content', type: 'string-or-null', optional: true },
         { path: 'finish_reason', type: 'string' },
         {
           path: 'message.tool_calls',
@@ -117,8 +117,8 @@ interface OpenAIResponse {
     message: {
       role: string;
       content?: string | null;
-      reasoning?: string;
-      reasoning_content?: string;
+      reasoning?: string | null;
+      reasoning_content?: string | null;
       tool_calls?: OpenAIToolCall[];
     };
     finish_reason: 'stop' | 'length' | 'tool_calls' | 'content_filter';
