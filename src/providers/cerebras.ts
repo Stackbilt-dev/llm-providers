@@ -189,7 +189,8 @@ export class CerebrasProvider extends BaseProvider {
 
         const data = await httpResponse.json() as unknown;
         validateSchema('cerebras', data, CEREBRAS_RESPONSE_SCHEMA);
-        return this.formatResponse(data as CerebrasResponse, Date.now() - startTime);
+        const formatted = this.formatResponse(data as CerebrasResponse, Date.now() - startTime);
+        return this.withGatewayCacheStatus(formatted, httpResponse);
       }, options);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
@@ -334,8 +335,7 @@ export class CerebrasProvider extends BaseProvider {
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${this.apiKey}`,
       'Content-Type': 'application/json',
-      ...this.getAIGatewayHeaders(request),
-      ...this.getCfGatewayHeaders(request)
+      ...this.getAIGatewayHeaders(request)
     };
 
     const options: RequestInit = {

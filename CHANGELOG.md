@@ -30,6 +30,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 ### Fixed
 - Groq, OpenAI and Cerebras now accept `null` in `message.reasoning` and `message.reasoning_content` on non-streaming chat completions (#138). Cerebras also accepts `null` in `message.thinking_content`. The adapters ignore null fields and preserve text from other reasoning fields.
 - Workers AI responses from models that report no finish reason (Llama, Mistral, Granite, QwQ and others) said `finishReason: 'stop'` even when the answer was cut off. When such a model reports its output tokens and they reach the limit in effect (the request's `maxTokens`, `CloudflareConfig.defaultMaxTokens`, the 512 sent on the Llama 3.2 Vision image path, or the model's documented default), the response now says `'length'`, with `lengthCause` (#136). An answer ending at exactly the limit is reported the same way; reported finish reasons, tool calls and responses without usage are unchanged.
+- HTTP adapters now send Gateway headers only to the default HTTPS origin at `gateway.ai.cloudflare.com` and reject Gateway redirects (#85). Non-streaming responses expose a recognized `cf-aig-cache-status` as `HIT` or `MISS` in `metadata.aiGatewayCacheStatus` and `cache.aiGateway.status`.
 
 ## [1.28.0] — 2026-11-09
 

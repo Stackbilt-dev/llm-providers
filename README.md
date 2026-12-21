@@ -240,10 +240,34 @@ When `cfGateway` is active, the provider injects `cf-aig-*` headers from
 | `cacheKey` (string)     | `cf-aig-cache-key` | passthrough       |
 | `skipCache` (boolean)   | `cf-aig-skip-cache`| `"true"`/`"false"`|
 
-An explicit `baseUrl` always wins: if you set both `baseUrl` and `cfGateway`, the
-`baseUrl` is used verbatim and no `cf-aig-*` headers are injected. Empty
-`accountId` or `gatewayId` throws `CfGatewayInvalidConfigError`
+An explicit `baseUrl` always wins. The adapters send Gateway headers only to
+`https://gateway.ai.cloudflare.com` on the default HTTPS port, including when you
+configure that endpoint manually. Gateway requests reject redirects so metadata
+cannot follow a redirect to another host. When the provider derives the URL from
+`cfGateway`, an empty `accountId` or `gatewayId` throws `CfGatewayInvalidConfigError`
 (`CF_GATEWAY_INVALID_CONFIG`) synchronously in the constructor.
+
+```typescript
+const response = await provider.generateResponse({
+  model: 'gpt-4o-mini',
+  messages: [{ role: 'user', content: 'What is a haiku?' }],
+  gatewayMetadata: {
+    cacheKey: 'tenant-123:openai:gpt-4o-mini:haiku-definition:v1',
+    cacheTtl: 300,
+    skipCache: false,
+  },
+});
+console.log(response.metadata?.aiGatewayCacheStatus);
+```
+
+For non-streaming HTTP calls, `response.metadata?.aiGatewayCacheStatus` and
+`response.cache?.aiGateway?.status` report `HIT` or `MISS` when the Gateway returns
+a recognized `cf-aig-cache-status` header. A custom key overrides the Gateway's
+default request identity. Scope it to the tenant and every input that affects
+the answer, or omit it to use [the Gateway default](https://developers.cloudflare.com/ai-gateway/features/caching/).
+Set `skipCache: true` to bypass the Gateway cache. This leaves provider prompt
+caching and the factory's `ResponseCacheAdapter` independent. To bypass a local
+response cache too, set `cache: { strategy: 'off' }`.
 
 ### Composable with semantic routing
 

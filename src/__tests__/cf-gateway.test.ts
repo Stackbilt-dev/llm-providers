@@ -11,6 +11,7 @@ import { CerebrasProvider } from '../providers/cerebras';
 import { GroqProvider } from '../providers/groq';
 import { NvidiaProvider } from '../providers/nvidia';
 import { CfGatewayInvalidConfigError } from '../errors';
+import { LLMProviders } from '../index';
 import { defaultCircuitBreakerManager } from '../utils/circuit-breaker';
 import type { LLMRequest } from '../types';
 
@@ -94,6 +95,101 @@ describe('cfGateway URL derivation', () => {
     const provider = new NvidiaProvider({ apiKey: 'k', cfGateway: { accountId: ACCOUNT, gatewayId: GATEWAY } });
     await provider.generateResponse({ ...baseRequest, model: 'meta/llama-3.3-70b-instruct' });
     expect(mockFetch.mock.calls[0][0]).toBe(`${expectedUrl('nvidia-nim/v1')}/chat/completions`);
+  });
+});
+
+describe('HTTP AI Gateway cache observability', () => {
+  const config = { apiKey: 'k', cfGateway: { accountId: ACCOUNT, gatewayId: GATEWAY } };
+  const request = {
+    ...baseRequest, model: 'gpt-4o-mini', tenantId: 'tenant',
+    gatewayMetadata: { cacheKey: 'tenant:abc', cacheTtl: 60, skipCache: false },
+  };
+
+  it.each([
+    [OpenAIProvider, 'gpt-4o-mini'],
+    [AnthropicProvider, 'claude-3-5-haiku-20241022'],
+    [CerebrasProvider, 'llama-3.1-8b'],
+    [GroqProvider, 'llama-3.3-70b-versatile'],
+    [NvidiaProvider, 'meta/llama-3.3-70b-instruct'],
+  ] as const)('reports a normalized hit for %s', async (Provider, model) => {
+    const body = Provider === AnthropicProvider ? anthropicBody() : chatCompletionBody(model);
+    body.headers.set('CF-AIG-Cache-Status', 'hit');
+    mockFetch.mockResolvedValueOnce(body);
+    const result = await new Provider(config).generateResponse({ ...request, model });
+    expect(result.metadata?.aiGatewayCacheStatus).toBe('HIT');
+    expect(result.cache?.aiGateway?.status).toBe('HIT');
+    const options = mockFetch.mock.calls[0][1];
+    expect(options.headers).toMatchObject({
+      'cf-aig-skip-cache': 'false', 'cf-aig-cache-key': 'tenant:abc', 'cf-aig-cache-ttl': '60',
+      'cf-aig-metadata': JSON.stringify({ tenantId: 'tenant' }),
+    });
+    expect(options.redirect).toBe('error');
+  });
+
+  it('honors an explicit Gateway URL and keeps provider metadata through the factory', async () => {
+    const body = chatCompletionBody(request.model);
+    body.headers.set('cf-aig-cache-status', 'Miss');
+    mockFetch.mockResolvedValueOnce(body);
+    const onCache = vi.fn();
+    const llm = new LLMProviders({
+      openai: { apiKey: 'k', baseUrl: 'https://GATEWAY.ai.cloudflare.com:443/v1/acct/gw/openai/v1' },
+      hooks: { onCache },
+    });
+    const result = await llm.generateResponse(request);
+    expect(mockFetch.mock.calls[0][1].headers['cf-aig-cache-key']).toBe('tenant:abc');
+    expect(result.metadata).toMatchObject({ aiGatewayCacheStatus: 'MISS', created: 1700000000 });
+    expect(result.cache?.aiGateway).toMatchObject({ status: 'MISS', cacheTtl: 60, cacheKey: 'tenant:abc' });
+    expect(onCache).toHaveBeenCalledWith(expect.objectContaining({ layer: 'ai-gateway-response', status: 'MISS' }));
+  });
+
+  it('forwards skipCache to the streaming endpoint without following redirects', async () => {
+    mockFetch.mockResolvedValueOnce(new Response('data: [DONE]\n\n'));
+    const stream = await new OpenAIProvider(config).streamResponse({
+      ...request, gatewayMetadata: { skipCache: true },
+    });
+    expect((await stream.getReader().read()).done).toBe(true);
+    const options = mockFetch.mock.calls[0][1];
+    expect(options.headers['cf-aig-skip-cache']).toBe('true');
+    expect(options.redirect).toBe('error');
+  });
+
+  it.each([
+    'https://gateway.ai.cloudflare.com.example.org/v1',
+    'https://fakegateway.ai.cloudflare.com/v1',
+    'https://gateway.ai.cloudflare.com@example.org/v1',
+    'https://example.org/gateway.ai.cloudflare.com',
+    'https://example.org/?next=https://gateway.ai.cloudflare.com',
+    'https://example.org/#gateway.ai.cloudflare.com',
+    'https://gateway.ai.cloudflare.com:444/v1',
+    'http://gateway.ai.cloudflare.com/v1',
+    'gateway.ai.cloudflare.com/v1',
+  ])('does not send controls or trust status on %s', async baseUrl => {
+    const body = chatCompletionBody(request.model);
+    body.headers.set('cf-aig-cache-status', 'HIT');
+    mockFetch.mockResolvedValueOnce(body);
+    const result = await new OpenAIProvider({ ...config, baseUrl }).generateResponse(request);
+    const headers = mockFetch.mock.calls[0][1].headers;
+    expect(Object.keys(headers).filter(name => name.startsWith('cf-aig-'))).toEqual([]);
+    expect(result.metadata?.aiGatewayCacheStatus).toBeUndefined();
+    expect(result.cache?.aiGateway?.status).toBeUndefined();
+  });
+
+  it('cannot activate Gateway metadata on a direct connection via updateConfig', async () => {
+    const provider = new OpenAIProvider({ apiKey: 'k' });
+    provider.updateConfig({ baseUrl: 'https://gateway.ai.cloudflare.com/v1/acct/gw/openai/v1' });
+    mockFetch.mockResolvedValueOnce(chatCompletionBody(request.model));
+    await provider.generateResponse(request);
+    expect(mockFetch.mock.calls[0][0]).toBe('https://api.openai.com/v1/chat/completions');
+    expect(mockFetch.mock.calls[0][1].headers['cf-aig-metadata']).toBeUndefined();
+  });
+
+  it.each([undefined, 'unknown', 'HIT, MISS'])('omits absent or unexpected status %s', async value => {
+    const body = chatCompletionBody(request.model);
+    if (value) body.headers.set('cf-aig-cache-status', value);
+    mockFetch.mockResolvedValueOnce(body);
+    const result = await new OpenAIProvider(config).generateResponse(request);
+    expect(result.metadata?.aiGatewayCacheStatus).toBeUndefined();
+    expect(result.cache?.aiGateway?.status).toBeUndefined();
   });
 });
 

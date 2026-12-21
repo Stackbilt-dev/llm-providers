@@ -183,7 +183,8 @@ export class NvidiaProvider extends BaseProvider {
 
         const data = await httpResponse.json() as unknown;
         validateSchema('nvidia', data, NVIDIA_RESPONSE_SCHEMA);
-        return this.formatResponse(data as NvidiaResponse, Date.now() - startTime);
+        const formatted = this.formatResponse(data as NvidiaResponse, Date.now() - startTime);
+        return this.withGatewayCacheStatus(formatted, httpResponse);
       }, options);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
@@ -367,8 +368,7 @@ export class NvidiaProvider extends BaseProvider {
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${this.apiKey}`,
       'Content-Type': 'application/json',
-      ...this.getAIGatewayHeaders(request),
-      ...this.getCfGatewayHeaders(request)
+      ...this.getAIGatewayHeaders(request)
     };
 
     const options: RequestInit = {
