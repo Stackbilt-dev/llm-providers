@@ -2,12 +2,8 @@ version: 2
 # Every entry has a 7-day cooldown: version-update PRs skip releases less than
 # a week old. Security updates aren't delayed by it.
 updates:
-  # Pinned SBOM generator used by the Supply Chain workflow (#137). Version
-  # updates cover @cyclonedx/cdxgen only: Dependabot does not update the
-  # `overrides` entries in .github/sbom/package.json (undici, body-parser, glob,
-  # minimatch and @isaacs/nonrecursive-glob-match). When a cdxgen bump lands,
-  # check whether its own versions are fixed and bump or drop each override by
-  # hand; the exact pins would otherwise hold those packages where they are.
+  # Dependabot updates cdxgen. Review the exact overrides in the SBOM tool
+  # manifest by hand on each bump, including pins for optional packages.
   - package-ecosystem: "npm"
     directory: "/.github/sbom"
     schedule:
