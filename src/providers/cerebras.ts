@@ -30,9 +30,9 @@ const CEREBRAS_RESPONSE_SCHEMA: SchemaField[] = [
       shape: [
         { path: 'message', type: 'object' },
         { path: 'message.content', type: 'string-or-null', optional: true },
-        { path: 'message.reasoning', type: 'string', optional: true },
-        { path: 'message.reasoning_content', type: 'string', optional: true },
-        { path: 'message.thinking_content', type: 'string', optional: true },
+        { path: 'message.reasoning', type: 'string-or-null', optional: true },
+        { path: 'message.reasoning_content', type: 'string-or-null', optional: true },
+        { path: 'message.thinking_content', type: 'string-or-null', optional: true },
         { path: 'finish_reason', type: 'string' },
         {
           path: 'message.tool_calls',
@@ -107,9 +107,9 @@ interface CerebrasResponse {
     message: {
       role: string;
       content?: string | null;
-      reasoning?: string;
-      reasoning_content?: string;
-      thinking_content?: string;
+      reasoning?: string | null;
+      reasoning_content?: string | null;
+      thinking_content?: string | null;
       tool_calls?: Array<{
         id: string;
         type: 'function';

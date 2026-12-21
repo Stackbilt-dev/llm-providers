@@ -780,6 +780,44 @@ describe.each(openAiCompatCases)('$name response schema validation', ({ name, fa
     expect(res.usage.inputTokens).toBe(10);
   });
 
+  const reasoningFields = ['reasoning', 'reasoning_content'];
+  if (name === 'cerebras') reasoningFields.push('thinking_content');
+
+  describe.each(reasoningFields)('message.%s', field => {
+    function generateWith(fields: Record<string, unknown>) {
+      const choice = validResponse.choices[0];
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          ...validResponse,
+          choices: [{ ...choice, message: { ...choice.message, ...fields } }],
+        }),
+        headers: new Headers({ 'content-type': 'application/json' }),
+      });
+      return provider.generateResponse({ messages: [{ role: 'user', content: 'hi' }], model });
+    }
+
+    it('treats null as absent reasoning', async () => {
+      const response = await generateWith({ [field]: null });
+      expect(response.content).toBe('hello');
+      expect(response.reasoning).toBeUndefined();
+    });
+
+    it('preserves text alongside a null alias', async () => {
+      const alias = field === 'reasoning' ? 'reasoning_content' : 'reasoning';
+      const response = await generateWith({ [field]: 'trace', [alias]: null });
+      expect(response.reasoning).toBe('trace');
+    });
+
+    it('still rejects non-string, non-null reasoning', async () => {
+      await expect(generateWith({ [field]: 42 })).rejects.toMatchObject({
+        code: 'SCHEMA_DRIFT',
+        provider: name,
+        path: `choices[0].message.${field}`,
+      });
+    });
+  });
+
   it('throws SchemaDriftError when usage.prompt_tokens is renamed', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,
