@@ -79,6 +79,7 @@ npm.cmd test
 npm.cmd run typecheck
 npm.cmd run test:worker-import
 npm.cmd run test:worker-cache
+npm.cmd run test:worker-gateway
 ```
 
 Git's ownership guard applies on this host. Use the per-command `safe.directory` override; no global Git setting was changed. `npm pack` can require approved npm-cache access outside the workspace; use a temporary pack destination to avoid overwriting existing archives.

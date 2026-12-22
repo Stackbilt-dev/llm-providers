@@ -42,6 +42,7 @@
     "test:package": "bash ./scripts/package-smoke.sh",
     "test:worker-import": "npm run build && node ./scripts/worker-import-smoke.mjs",
     "test:worker-cache": "esbuild scripts/worker-cache.mjs --bundle --format=esm --outfile=node_modules/.cache/worker-cache.mjs && workerd test scripts/worker-cache.capnp",
+    "test:worker-gateway": "esbuild scripts/worker-gateway.mjs --bundle --format=esm --outfile=node_modules/.cache/worker-gateway.mjs && workerd test scripts/worker-gateway.capnp",
     "test:watch": "npm run sync:version && vitest watch",
     "test:coverage": "npm run sync:version && vitest run --coverage",
     "prepare": "npm run build",
