@@ -1195,8 +1195,9 @@ export class LLMProviderFactory {
     toolExecutor: ToolExecutor,
     opts: ToolLoopOptions = {}
   ): Promise<LLMResponse> {
-    // Tenant and cache policy are fixed for the whole loop. Everything else is read
-    // from the caller's request each turn, so `onIteration` can still change it.
+    // Tenant, cache policy and the starting messages are fixed for the whole loop.
+    // Everything else is read from the caller's request each turn, so `onIteration`
+    // can still change it.
     const scope = { tenantId: request.tenantId, cache: snapshotCache(request.cache) };
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
