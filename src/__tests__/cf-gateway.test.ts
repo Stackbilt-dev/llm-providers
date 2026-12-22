@@ -123,7 +123,7 @@ describe('HTTP AI Gateway cache observability', () => {
       'cf-aig-skip-cache': 'false', 'cf-aig-cache-key': 'tenant:abc', 'cf-aig-cache-ttl': '60',
       'cf-aig-metadata': JSON.stringify({ tenantId: 'tenant' }),
     });
-    expect(options.redirect).toBe('error');
+    expect(options.redirect).toBe('manual');
   });
 
   it('honors an explicit Gateway URL and keeps provider metadata through the factory', async () => {
@@ -150,7 +150,24 @@ describe('HTTP AI Gateway cache observability', () => {
     expect((await stream.getReader().read()).done).toBe(true);
     const options = mockFetch.mock.calls[0][1];
     expect(options.headers['cf-aig-skip-cache']).toBe('true');
-    expect(options.redirect).toBe('error');
+    expect(options.redirect).toBe('manual');
+  });
+
+  it.each([
+    ['a 302', () => new Response(null, { status: 302, headers: { location: 'https://example.org/' } }), 302],
+    ['a browser opaque redirect', () => Object.defineProperties(new Response(null), {
+      type: { value: 'opaqueredirect' }, status: { value: 0 }, ok: { value: false },
+    }), 0],
+  ] as const)('refuses %s without retrying', async (_name, redirect, statusCode) => {
+    mockFetch.mockImplementation(async () => redirect());
+    const provider = new OpenAIProvider({ ...config, maxRetries: 2, enableCircuitBreaker: false });
+    await expect(provider.generateResponse(request)).rejects.toMatchObject({
+      statusCode, retryable: false, message: expect.stringContaining('returned a redirect'),
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const stream = await provider.streamResponse(request).catch(error => error);
+    await expect(stream instanceof Error ? Promise.reject(stream) : stream.getReader().read())
+      .rejects.toMatchObject({ statusCode });
   });
 
   it.each([

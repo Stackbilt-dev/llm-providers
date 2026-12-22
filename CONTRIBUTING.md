@@ -25,6 +25,7 @@ npm run test:watch   # Re-run on file changes
 npm run build        # Compile to dist/
 npm run test:worker-import # Build and check the Worker import graph
 npm run test:worker-cache  # Exercise the factory cache in workerd with a fake AI binding
+npm run test:worker-gateway  # HTTP adapters through AI Gateway, in workerd
 ```
 
 ## Guidelines

@@ -10,4 +10,5 @@ npm test
 npm run test:package
 npm run test:worker-import
 npm run test:worker-cache --if-present
+npm run test:worker-gateway --if-present
 npm audit --omit=dev
