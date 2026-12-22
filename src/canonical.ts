@@ -13,7 +13,7 @@ import type {
   ProviderContent,
 } from './types.js';
 import { copyProviderContent } from './utils/provider-content.js';
-import { copyWithFields, snapshotCache } from './utils/request-scope.js';
+import { snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -308,8 +308,9 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
 
 /** Explicit canonical boundary, including messages + metadata-only requests. */
 export function normalizeCanonicalRequest(request: CanonicalLLMRequest): CanonicalLLMRequest {
-  const metadata = request.metadata;
-  return copyWithFields(request, {
+  const { metadata, ...fields } = request;
+  return {
+    ...fields,
     messages: request.messages.map(copyMessage),
     sampling: request.sampling ? { ...request.sampling } : undefined,
     tools: request.tools?.map(copyTool),
@@ -318,12 +319,21 @@ export function normalizeCanonicalRequest(request: CanonicalLLMRequest): Canonic
     media: request.media?.map(part => ({ ...part })),
     requirements: request.requirements ? { ...request.requirements } : undefined,
     providerOptions: copyProviderOptions(request.providerOptions),
-    metadata: metadata ? copyWithFields(metadata, {
-      tenantId: metadata.tenantId,
-      cache: snapshotCache(metadata.cache),
-      custom: copyRecord(metadata.custom),
-    }) : undefined,
-  });
+    metadata: metadata ? copyMetadata(metadata) : undefined,
+  };
+}
+
+// Destructuring reads each field once, including hidden and inherited ones.
+function copyMetadata(metadata: NonNullable<CanonicalLLMRequest['metadata']>): NonNullable<CanonicalLLMRequest['metadata']> {
+  const { requestId, tenantId, gateway, cache, custom, ...rest } = metadata;
+  return {
+    ...rest,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(tenantId !== undefined ? { tenantId } : {}),
+    ...(gateway !== undefined ? { gateway } : {}),
+    ...(cache !== undefined ? { cache: snapshotCache(cache) } : {}),
+    custom: copyRecord(custom),
+  };
 }
 
 function normalizeOutputFormat(format: LLMRequest['response_format'] | undefined): CanonicalOutputFormat {

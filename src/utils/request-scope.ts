@@ -1,8 +1,10 @@
 import type { CacheHints } from '../types.js';
 
-// Keep accessors lazy and visible to the cache bypass check. They must run on
-// the original receiver (e.g. a private field or a WeakMap keyed by the input).
-// Never invoke a getter for an explicitly replaced field, such as tenantId.
+// Copy data fields as writable values, read through the source so a proxy's
+// `get` trap (e.g. redaction) still applies. Keep accessors lazy and visible to
+// the cache bypass check. They must run on the original receiver (e.g. a private
+// field or a WeakMap keyed by the input). Never read an explicitly replaced
+// field, such as tenantId.
 export function copyWithFields<T extends object>(source: T, fields: Partial<T>): T {
   const copy = Object.create(Object.getPrototypeOf(source), Object.getOwnPropertyDescriptors(fields));
   const seen = new Set(Reflect.ownKeys(fields));
@@ -12,8 +14,10 @@ export function copyWithFields<T extends object>(source: T, fields: Partial<T>):
       seen.add(key);
       const descriptor = Object.getOwnPropertyDescriptor(obj, key);
       if (!descriptor || (obj !== source && !descriptor.get)) continue;
-      if (descriptor.get) descriptor.get = descriptor.get.bind(source);
-      Object.defineProperty(copy, key, descriptor);
+      const { enumerable } = descriptor;
+      Object.defineProperty(copy, key, descriptor.get
+        ? { get: () => Reflect.get(source, key), enumerable, configurable: true }
+        : { value: Reflect.get(source, key), enumerable, configurable: true, writable: true });
     }
   }
   return copy;

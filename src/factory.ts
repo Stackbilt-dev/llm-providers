@@ -415,13 +415,21 @@ function warnCacheFailure(logger: Logger, message: string): void {
 // telemetry and every tool turn must see the same tenant and cache policy.
 function copyRequest(request: LLMRequest, changes: Partial<LLMRequest> = {}): LLMRequest {
   const result = copyWithFields(request, {
-    tenantId: request.tenantId,
-    cache: snapshotCache(request.cache),
+    ...('tenantId' in changes ? {} : { tenantId: request.tenantId }),
+    ...('cache' in changes ? {} : { cache: snapshotCache(request.cache) }),
     ...('inputTokenCount' in request ? { inputTokenCount: request.inputTokenCount } : {}),
     ...changes,
   });
   carryInputTokenCountMark(request, result);
   return result;
+}
+
+/** Removes the count from a copy, without exposing a getter on the caller's class. */
+function dropInputTokenCount(request: LLMRequest): void {
+  delete request.inputTokenCount;
+  if ('inputTokenCount' in request) {
+    Object.defineProperty(request, 'inputTokenCount', { value: undefined, enumerable: true, configurable: true, writable: true });
+  }
 }
 
 /**
@@ -1182,10 +1190,13 @@ export class LLMProviderFactory {
     toolExecutor: ToolExecutor,
     opts: ToolLoopOptions = {}
   ): Promise<LLMResponse> {
-    request = copyRequest(request);
+    // Tenant and cache policy are fixed for the whole loop. Everything else is read
+    // from the caller's request each turn, so `onIteration` can still change it.
+    const scope = { tenantId: request.tenantId, cache: snapshotCache(request.cache) };
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
     let messages = [...request.messages];
+    const callerMessageCount = messages.length;
 
     let lastResponseCost = 0;
 
@@ -1214,11 +1225,11 @@ export class LLMProviderFactory {
       // count plus an estimate of only the appended messages.
       // A sum past the safe-integer range drops the count rather than throwing
       // after earlier iterations were billed.
-      const iterationRequest = copyRequest(request, { messages });
-      if (iteration > 0 && request.inputTokenCount !== undefined) {
-        const appended = messages.slice(request.messages.length);
-        const count = addToInputTokenCount(request.inputTokenCount, estimateRequestInputTokens({ messages: appended }));
-        if (count === undefined) delete iterationRequest.inputTokenCount;
+      const iterationRequest = copyRequest(request, { ...scope, messages });
+      if (iteration > 0 && iterationRequest.inputTokenCount !== undefined) {
+        const appended = messages.slice(callerMessageCount);
+        const count = addToInputTokenCount(iterationRequest.inputTokenCount, estimateRequestInputTokens({ messages: appended }));
+        if (count === undefined) dropInputTokenCount(iterationRequest);
         else {
           iterationRequest.inputTokenCount = count;
           markInputTokenCountPartlyEstimated(iterationRequest);
@@ -1369,9 +1380,9 @@ export class LLMProviderFactory {
     // hold the whole JSON schema), so add an estimate of it. Replacing the
     // caller's own prompt still adds, which can only overcount.
     if (typeof input !== 'string' && request.inputTokenCount !== undefined && request.systemPrompt !== input.systemPrompt) {
-      assertInputTokenCount(input.inputTokenCount);
-      const count = addToInputTokenCount(input.inputTokenCount, Math.ceil((request.systemPrompt ?? '').length / 4));
-      if (count === undefined) delete request.inputTokenCount;
+      assertInputTokenCount(request.inputTokenCount);
+      const count = addToInputTokenCount(request.inputTokenCount, Math.ceil((request.systemPrompt ?? '').length / 4));
+      if (count === undefined) dropInputTokenCount(request);
       else {
         request.inputTokenCount = count;
         markInputTokenCountPartlyEstimated(request);

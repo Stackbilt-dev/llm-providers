@@ -123,6 +123,60 @@ describe('response cache isolation', () => {
     expect(cache.put).not.toHaveBeenCalled();
   });
 
+  it('applies request changes between tool turns but keeps the tenant and cache policy', async () => {
+    const { factory, cache } = setup();
+    const generate = vi.mocked(CloudflareProvider.prototype.generateResponse);
+    generate.mockResolvedValueOnce({ ...response, toolCalls: [
+      { type: 'function', id: '1', function: { name: 'lookup', arguments: '{}' } },
+    ] });
+    const input: LLMRequest = {
+      ...request, model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', cache: { strategy: 'off' }, toolChoice: 'required',
+      tools: [{ type: 'function', function: { name: 'lookup', description: 'd', parameters: { type: 'object', properties: {} } } }],
+    };
+    await factory.generateResponseWithTools(input, { execute: vi.fn().mockResolvedValue('ok') }, {
+      onIteration: () => {
+        Object.assign(input, { toolChoice: 'auto', maxTokens: 9, systemPrompt: 'next', tenantId: 'b', cache: { strategy: 'response' } });
+      },
+    });
+    expect(generate.mock.calls.map(([r]) => [r.toolChoice, r.maxTokens, r.systemPrompt, r.tenantId, r.cache?.strategy])).toEqual([
+      ['required', undefined, undefined, 'tenant-a', 'off'],
+      ['auto', 9, 'next', 'tenant-a', 'off'],
+    ]);
+    expect(cache.get).not.toHaveBeenCalled();
+  });
+
+  it('sends the values a proxy get trap returns, not its raw target', async () => {
+    const { factory } = setup();
+    const redacted = [{ role: 'user' as const, content: 'REDACTED' }];
+    const target = Object.defineProperty({ ...request }, 'systemPrompt', { get: () => 'raw system', enumerable: true, configurable: true });
+    const input = new Proxy(target, {
+      get(source, key) {
+        if (key === 'messages') return redacted;
+        if (key === 'systemPrompt') return 'clean system';
+        return Reflect.get(source, key);
+      },
+    });
+    await factory.generateResponse(input);
+    await factory.generateResponseWithTools(input, vi.fn());
+    for (const [sent] of vi.mocked(CloudflareProvider.prototype.generateResponse).mock.calls) {
+      expect(sent.messages).toEqual(redacted);
+      expect(sent.systemPrompt).toBe('clean system');
+    }
+  });
+
+  it('drops an overflowing token count without re-reading a private class getter', async () => {
+    const { factory } = setup();
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockResolvedValue({ ...response, message: '{}' });
+    class Input {
+      model = request.model;
+      messages = request.messages;
+      #count = Number.MAX_SAFE_INTEGER;
+      get inputTokenCount() { return this.#count; }
+    }
+    await factory.classify(new Input());
+    expect(vi.mocked(CloudflareProvider.prototype.generateResponse).mock.calls[0][0].inputTokenCount).toBeUndefined();
+  });
+
   it('keeps hidden system prompts on dispatch and never aliases them', async () => {
     const { factory } = setup();
     const generate = vi.mocked(CloudflareProvider.prototype.generateResponse);

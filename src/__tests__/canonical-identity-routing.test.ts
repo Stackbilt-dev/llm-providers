@@ -27,6 +27,19 @@ describe('explicit normalization boundaries', () => {
     expect([metadataReads, tenantReads, strategyReads]).toEqual([1, 1, 1]);
   });
 
+  it('returns a plain, editable copy of frozen or accessor-backed input', () => {
+    let reads = 0;
+    const canonical = normalizeCanonicalRequest(Object.freeze({
+      messages, model: 'a', get system() { return `s${reads++}`; },
+      metadata: Object.freeze({ requestId: 'r1' }),
+    }));
+    expect([canonical.system, canonical.system]).toEqual(['s0', 's0']);
+    canonical.model = 'b';
+    canonical.metadata!.requestId = 'r2';
+    expect(canonical).toMatchObject({ model: 'b', metadata: { requestId: 'r2' } });
+    expect(Object.keys(canonical.metadata!)).toEqual(['requestId', 'custom']);
+  });
+
   it('preserves accessor-backed tenant and cache policy through canonical normalization', () => {
     class Scope {
       get tenantId() { return 'tenant'; }
