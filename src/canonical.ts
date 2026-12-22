@@ -328,10 +328,10 @@ function copyMetadata(metadata: NonNullable<CanonicalLLMRequest['metadata']>): N
   const { requestId, tenantId, gateway, cache, custom, ...rest } = metadata;
   return {
     ...rest,
-    ...(requestId !== undefined ? { requestId } : {}),
-    ...(tenantId !== undefined ? { tenantId } : {}),
-    ...(gateway !== undefined ? { gateway } : {}),
-    ...(cache !== undefined ? { cache: snapshotCache(cache) } : {}),
+    ...('requestId' in metadata ? { requestId } : {}),
+    ...('tenantId' in metadata ? { tenantId } : {}),
+    ...('gateway' in metadata ? { gateway } : {}),
+    ...('cache' in metadata ? { cache: snapshotCache(cache) } : {}),
     custom: copyRecord(custom),
   };
 }

@@ -23,8 +23,27 @@ export function copyWithFields<T extends object>(source: T, fields: Partial<T>):
   return copy;
 }
 
+/** Replace a copy's lazy accessors with their current values, each read once. */
+export function materializeAccessors<T extends object>(copy: T): T {
+  for (const key of Reflect.ownKeys(copy)) {
+    const descriptor = Object.getOwnPropertyDescriptor(copy, key);
+    if (!descriptor?.get) continue;
+    let value: unknown;
+    try {
+      value = descriptor.get.call(copy);
+    } catch {
+      continue; // An unrelated getter may throw. A field that is used throws there.
+    }
+    Object.defineProperty(copy, key, { value, enumerable: descriptor.enumerable, configurable: true, writable: true });
+  }
+  return copy;
+}
+
 export function snapshotCache(cache?: CacheHints): CacheHints | undefined {
   if (!cache) return undefined;
+  // Reads hidden and inherited hints too, without adding keys that aren't set.
   const { strategy, key, ttl, sessionId, cacheablePrefix } = cache;
-  return { strategy, key, ttl, sessionId, cacheablePrefix };
+  return Object.fromEntries(
+    Object.entries({ strategy, key, ttl, sessionId, cacheablePrefix }).filter(([, value]) => value !== undefined),
+  );
 }

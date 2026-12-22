@@ -55,7 +55,7 @@ import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse } from './utils/response-cache.js';
-import { copyWithFields, snapshotCache } from './utils/request-scope.js';
+import { copyWithFields, materializeAccessors, snapshotCache } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -2524,11 +2524,8 @@ export class LLMProviderFactory {
     providerModels: Map<string, string>
   ): LLMRequest {
     const model = providerModels.get(providerName);
-    if (!model) {
-      return request;
-    }
-
-    return copyRequest(request, { model });
+    // Quota admission, dispatch and adapter retries must all see the same values.
+    return materializeAccessors(copyRequest(request, model ? { model } : {}));
   }
 
   private applyFallbackDecision(

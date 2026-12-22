@@ -40,6 +40,14 @@ describe('explicit normalization boundaries', () => {
     expect(Object.keys(canonical.metadata!)).toEqual(['requestId', 'custom']);
   });
 
+  it('adds and drops no keys on ordinary metadata', () => {
+    const canonical = normalizeCanonicalRequest({
+      messages, metadata: { requestId: undefined, tenantId: 'a', cache: { strategy: 'off' }, custom: { a: 1 } },
+    });
+    expect(canonical.metadata).toStrictEqual({ requestId: undefined, tenantId: 'a', cache: { strategy: 'off' }, custom: { a: 1 } });
+    expect(canonicalToLLMRequest(canonical).cache).toStrictEqual({ strategy: 'off' });
+  });
+
   it('preserves accessor-backed tenant and cache policy through canonical normalization', () => {
     class Scope {
       get tenantId() { return 'tenant'; }

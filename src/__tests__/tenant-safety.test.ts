@@ -145,6 +145,58 @@ describe('response cache isolation', () => {
     expect(cache.get).not.toHaveBeenCalled();
   });
 
+  it.each(['direct', 'tools', 'classify'] as const)('sends the getter values that quota admitted on %s requests', async mode => {
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockRestore();
+    const run = vi.fn().mockResolvedValue({ response: '{}' });
+    let maxTokens = 10, content = 'before';
+    const { factory } = setup({
+      cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0 },
+      quotaHook: { check: vi.fn(async () => { maxTokens = 4000; content = 'after'; return { allowed: true }; }), record: vi.fn(async () => {}) },
+    });
+    const input: LLMRequest = {
+      model: request.model,
+      get maxTokens() { return maxTokens; },
+      get messages() { return [{ role: 'user' as const, content }]; },
+    };
+    if (mode === 'direct') await factory.generateResponse(input);
+    else if (mode === 'tools') await factory.generateResponseWithTools(input, vi.fn());
+    else await factory.classify(input);
+    expect(run.mock.calls[0][1].max_tokens).toBe(10);
+    expect(run.mock.calls[0][1].messages).toContainEqual({ role: 'user', content: 'before' });
+  });
+
+  it('repeats the same getter values when an adapter retries', async () => {
+    let reads = 0;
+    const model = 'openai/gpt-oss-120b';
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('{"error":{"message":"x"}}', { status: 500 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'x', object: 'chat.completion', created: 1, model,
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }), { headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const factory = new LLMProviderFactory({ groq: { apiKey: 'fake', maxRetries: 1, retryDelay: 1 }, stateScope: 'client' });
+      await factory.generateResponse({ model, messages: request.messages, get systemPrompt() { return `s${reads++}`; } });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).messages[0].content);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe(sent[1]);
+  });
+
+  it('ignores an unrelated getter that throws', async () => {
+    const { factory } = setup();
+    class Input {
+      model = request.model;
+      messages = request.messages;
+      get debug(): string { throw new Error('unavailable'); }
+    }
+    expect((await factory.generateResponse(new Input())).message).toBe('fresh answer');
+  });
+
   it('sends the values a proxy get trap returns, not its raw target', async () => {
     const { factory } = setup();
     const redacted = [{ role: 'user' as const, content: 'REDACTED' }];
