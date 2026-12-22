@@ -3,7 +3,12 @@
 All notable changes to `@stackbilt/llm-providers` are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.29.0] — 2026-12-22
+
+Upgrade notes (details below):
+- **Model, provider and cost can change for unpinned requests.** Long-context inference now counts system text and ignores `maxTokens`. With OpenAI and Anthropic configured, a short message with a 20,000-character system prompt moves from `gpt-4o-mini` to `claude-sonnet-4-6`, about 20 times the input price. Set `model` to keep a model (see Changed).
+- **More `NoRouteError`s.** Unpinned requests whose built-in tools or explicit canonical requirements no configured model meets now throw instead of dropping the requirement (see Changed).
+- **Response cache entries miss once** after upgrading.
 
 ### Added
 - Typed `routing.workload` on legacy and canonical requests, optional `source` and `confidence`, and a factory `routingHintMinConfidence` floor (#146). Client preflight reports the use case that picked the model, including legacy `metadata.useCase` and cost optimization, with `useCaseSource`, `routingHintSource` and `routingHintRejected`. Vision, tools and structured output take precedence over conflicting `routing.workload` hints. `metadata.useCase` behaves as before.
