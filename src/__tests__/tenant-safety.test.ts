@@ -239,6 +239,61 @@ describe('response cache isolation', () => {
     expect(generate.mock.calls.map(([r]) => r.systemPrompt)).toEqual(['alpha', 'beta']);
   });
 
+  it.each(['~standard', '~kind'])('caches schemas carrying a hidden %s marker, keyed on their JSON', async marker => {
+    const { factory, cache } = setup();
+    const schema = (type: string) => Object.defineProperty(
+      { type: 'object', properties: { a: Object.defineProperty({ type }, marker, { value: () => type }) } },
+      marker, { value: { vendor: 'lib', validate: () => true } },
+    );
+    const input = (type: string): LLMRequest => ({
+      ...request,
+      tools: [{ type: 'function', function: { name: 'f', description: 'd', parameters: schema(type) } }],
+      response_format: { type: 'json_schema', json_schema: { name: 's', schema: schema(type) } },
+    });
+    await factory.generateResponse(input('string'));
+    await factory.generateResponse(input('string'));
+    expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(1);
+    await factory.generateResponse(input('number'));
+    expect(CloudflareProvider.prototype.generateResponse).toHaveBeenCalledTimes(2);
+    expect(new Set(cache.get.mock.calls.map(([key]) => key)).size).toBe(2);
+  });
+
+  it('still bypasses schemas whose JSON can change, and hidden fields elsewhere', async () => {
+    const tool = (parameters: object): Partial<LLMRequest> => ({
+      tools: [{ type: 'function', function: { name: 'f', description: 'd', parameters: parameters as never } }],
+    });
+    for (const change of [
+      tool(Object.defineProperty({ type: 'object' }, 'toJSON', { value: () => ({ type: 'string' }) })),
+      tool({ get type() { return 'object'; } }),
+      { metadata: Object.defineProperty({}, '~standard', { value: 1 }) },
+      { metadata: { request: { tools: [{ function: { parameters: Object.defineProperty({}, 'x', { value: 1 }) } }] } } },
+    ]) expect(await deriveResponseCacheKey({ ...request, ...change }, 'app', {})).toBeUndefined();
+  });
+
+  it.each([
+    ['storage error', () => Promise.reject(new Error('private 429'))],
+    ['invalid JSON', async () => 'private'],
+    ['invalid entry', async () => '{"private":1}'],
+  ] as const)('reports %s without the stored text', async (stage, get) => {
+    const onCache = vi.fn();
+    const warn = vi.fn();
+    const { factory, cache } = setup({ hooks: { onCache }, logger: { debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() } });
+    cache.get.mockImplementation(get);
+    expect((await factory.generateResponse(request)).message).toBe('fresh answer');
+    expect(onCache).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'error', cache: { factory: expect.objectContaining({ error: `Response cache read failed: ${stage}` }) },
+    }));
+    expect(JSON.stringify([onCache.mock.calls, warn.mock.calls])).not.toContain('private');
+  });
+
+  it('accepts an adapter whose put returns nothing', async () => {
+    const warn = vi.fn();
+    const { factory, cache } = setup({ logger: { debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() } });
+    cache.put.mockImplementation((() => undefined) as never);
+    expect((await factory.generateResponse(request)).message).toBe('fresh answer');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('does not cache messages whose contents are hidden from JSON', async () => {
     const { factory, cache } = setup();
     const message = Object.defineProperty({ ...request.messages[0] }, 'content', { value: 'hidden', enumerable: false });

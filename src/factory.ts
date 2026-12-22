@@ -648,13 +648,18 @@ export class LLMProviderFactory {
     }
 
     if (this.config.responseCache && responseCacheKey !== undefined) {
+      // Parser and adapter errors can quote the cache value, so report only the stage.
+      let failure = 'storage error';
       try {
         const cached = await this.config.responseCache.get(responseCacheKey!);
         if (cached !== null) {
+          failure = 'invalid JSON';
           const parsed: unknown = JSON.parse(cached);
+          failure = 'invalid entry';
           if (!isCachedResponse(parsed) || !this.providers.has(parsed.provider)) {
             throw new Error('Invalid cached response envelope');
           }
+          failure = 'quota check error';
           // A cached completion does not authorize access for a denied tenant.
           await this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0);
           const cache = mergeCacheObservability(parsed.cache, {
@@ -684,13 +689,12 @@ export class LLMProviderFactory {
             factory: {
               status: 'error',
               key: responseCacheKey,
-              // Parser and adapter errors can quote the cache value.
-              error: 'Response cache read failed',
+              error: `Response cache read failed: ${failure}`,
             }
           },
           timestamp: Date.now(),
         });
-        warnCacheFailure(this.logger, 'Response cache read failed, proceeding without cache');
+        warnCacheFailure(this.logger, `Response cache read failed: ${failure}, proceeding without cache`);
       }
     }
 
@@ -944,11 +948,12 @@ export class LLMProviderFactory {
             // fallback after a successful provider call.
             const onWriteError = () => warnCacheFailure(this.logger, 'Response cache write failed');
             try {
-              this.config.responseCache.put(
+              // An untyped adapter may return nothing from a write that succeeded.
+              Promise.resolve(this.config.responseCache.put(
                 responseCacheKey,
                 JSON.stringify(response),
                 this.config.responseCacheDefaultTtl
-              ).catch(onWriteError);
+              )).catch(onWriteError);
             } catch {
               onWriteError();
             }
