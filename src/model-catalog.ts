@@ -1,4 +1,5 @@
 import type { CreditLedger } from './utils/credit-ledger.js';
+import { explicitRequirements } from './utils/routing-input.js';
 import type { CircuitBreakerState, LLMRequest, ModelCapabilities } from './types.js';
 import { NoRouteError } from './errors.js';
 import { isValidInputTokenCount } from './utils/input-token-count.js';
@@ -1022,18 +1023,22 @@ export const MODEL_CATALOG: readonly ModelCatalogEntry[] = [
 
 function isStructuredRequest(request: Partial<LLMRequest> | undefined): boolean {
   const type = request?.response_format?.type;
-  return type === 'json_object' || type === 'json_schema';
+  return request?.routingRequirements?.structuredOutput === true || type === 'json_object' || type === 'json_schema';
 }
 
 function usesTools(request: Partial<LLMRequest> | undefined): boolean {
   if (!request) return false;
-  return (request.tools?.length ?? 0) > 0 || (request.messages ?? []).some(message =>
+  return (request.builtInTools?.length ?? 0) > 0 || usesFunctionTools(request);
+}
+
+function usesFunctionTools(request: Partial<LLMRequest>): boolean {
+  return request.routingRequirements?.toolCalling === true || (request.tools?.length ?? 0) > 0 || (request.messages ?? []).some(message =>
     (message.toolCalls?.length ?? 0) > 0 || (message.toolResults?.length ?? 0) > 0
   );
 }
 
 function usesVision(request: Partial<LLMRequest> | undefined): boolean {
-  return (request?.images?.length ?? 0) > 0;
+  return request?.routingRequirements?.vision === true || (request?.images?.length ?? 0) > 0;
 }
 
 function stringLength(value: unknown): number {
@@ -1081,11 +1086,6 @@ function totalMessageLength(request: Partial<LLMRequest> | undefined): number {
   return sumOver(request?.messages, messageLength);
 }
 
-/** Message text only, for use-case inference (unchanged by context-window routing). */
-function totalMessageTextLength(request: Partial<LLMRequest> | undefined): number {
-  return sumOver(request?.messages, message => stringLength(message.content));
-}
-
 /**
  * Input size for routing. Returns `LLMRequest.inputTokenCount` when it is a valid
  * count (the caller's own count, which can include tool definitions). Otherwise a
@@ -1097,6 +1097,10 @@ export function estimateRequestInputTokens(request: Partial<LLMRequest> | undefi
   // A caller-supplied count replaces the estimate. An unusable value is ignored
   // here, so catalog helpers don't throw; the factory rejects it on entry.
   if (isValidInputTokenCount(request?.inputTokenCount)) return request.inputTokenCount;
+  return estimateInputFromContent(request);
+}
+
+function estimateInputFromContent(request: Partial<LLMRequest> | undefined): number {
   const charCount = totalMessageLength(request) + stringLength(request?.systemPrompt);
   return Math.max(1, Math.ceil(charCount / 4));
 }
@@ -1183,6 +1187,28 @@ function scoreLedger(entry: ModelCatalogEntry, context: ModelSelectionContext): 
   return score;
 }
 
+/** Explicit canonical capabilities and named built-ins must survive fallback. */
+export function satisfiesRoutingRequirements(
+  entry: ModelCatalogEntry | undefined, request: Partial<LLMRequest>,
+): boolean {
+  const capabilities = entry?.capabilities;
+  const required = explicitRequirements(request);
+  if (required.vision && !capabilities?.supportsVision) return false;
+  // A structured output requirement without a format uses tool support as a proxy.
+  // Explicit formats have provider-specific native and emulated paths.
+  if ((required.toolCalling || required.structuredOutput) && !capabilities?.supportsTools) return false;
+  return (request.builtInTools ?? []).every(tool => capabilities?.supportsBuiltInTools?.includes(tool.type));
+}
+
+/** Names an explicit requirement that a catalog model can't meet. Unknown models pass. */
+export function unmetPinRequirement(entry: ModelCatalogEntry | undefined, request: Partial<LLMRequest>): string | undefined {
+  if (!entry) return undefined;
+  const required = explicitRequirements(request);
+  if (required.vision && !entry.capabilities.supportsVision) return 'vision';
+  if (entry.capabilities.supportsTools) return undefined;
+  return required.toolCalling ? 'toolCalling' : required.structuredOutput ? 'structuredOutput' : undefined;
+}
+
 function isCompatible(entry: ModelCatalogEntry, context: ModelSelectionContext, useCase?: ModelRecommendationUseCase): boolean {
   const request = context.request;
 
@@ -1196,6 +1222,11 @@ function isCompatible(entry: ModelCatalogEntry, context: ModelSelectionContext, 
 
   if (!request) return true;
 
+  if (!satisfiesRoutingRequirements(entry, request)) return false;
+  // Filtering by a Compound-only tool must not silently opt the caller into
+  // Compound surcharges. Explicit pins are handled before catalog ranking.
+  if (request.builtInTools?.length && useCase !== 'RESEARCH' && entry.provider === 'groq'
+    && entry.model.startsWith('groq/compound')) return false;
   if (usesVision(request) && !entry.capabilities.supportsVision) return false;
   if (usesTools(request) && !entry.capabilities.supportsTools) return false;
 
@@ -1221,12 +1252,9 @@ export function inferUseCaseFromRequest(request: Partial<LLMRequest>): ModelReco
   if (usesVision(request)) return 'VISION';
   if (usesTools(request) || isStructuredRequest(request)) return 'TOOL_CALLING';
 
-  const messageLength = totalMessageTextLength(request);
-  if ((request.maxTokens ?? 0) >= 4000 || messageLength >= 20_000) {
-    return 'LONG_CONTEXT';
-  }
-
-  return 'BALANCED';
+  // Preserve the roughly 20k-character threshold, expressed in input tokens.
+  // A supplied count controls fit and cost, independently of workload (see #136).
+  return estimateInputFromContent(request) >= 5_000 ? 'LONG_CONTEXT' : 'BALANCED';
 }
 
 export function rankModels(
@@ -1258,7 +1286,12 @@ export function getRecommendedModel(
   availableProviders: string[],
   context: ModelSelectionContext = {},
 ): string {
-  const ranked = rankModels(useCase, availableProviders, context);
+  let ranked = rankModels(useCase, availableProviders, context);
+  if (ranked.length === 0 && (context.request?.builtInTools?.length || context.request?.routingRequirements)) {
+    // Always name a model when one exists, as before these fields were ranked.
+    const { builtInTools, routingRequirements, ...plain } = context.request;
+    ranked = rankModels(useCase, availableProviders, { ...context, request: plain });
+  }
 
   if (ranked.length === 0) {
     throw new Error('No available providers configured');
@@ -1270,12 +1303,13 @@ export function getRecommendedModel(
 export function normalizeModelWorkload(
   workload: ModelRecommendationUseCase | ModelWorkloadClass
 ): ModelRecommendationUseCase {
-  if (USE_CASES.has(workload as ModelRecommendationUseCase)) {
-    return workload as ModelRecommendationUseCase;
+  const upper = workload.toUpperCase() as ModelRecommendationUseCase;
+  if (USE_CASES.has(upper)) {
+    return upper;
   }
 
   const normalized = workload.toLowerCase() as ModelWorkloadClass;
-  const useCase = WORKLOAD_USE_CASES[normalized];
+  const useCase = Object.hasOwn(WORKLOAD_USE_CASES, normalized) ? WORKLOAD_USE_CASES[normalized] : undefined;
   if (!useCase) {
     throw new Error(`Unknown model workload class: ${workload}`);
   }
@@ -1325,8 +1359,12 @@ export function getProviderDefaultModel(
   request: Partial<LLMRequest> = {},
   context: Omit<ModelSelectionContext, 'request'> = {},
 ): string {
-  const useCase = inferUseCaseFromRequest(request);
-  return getRecommendedModel(useCase, [provider], { ...context, request });
+  const ranked = rankModels(inferUseCaseFromRequest(request), [provider], { ...context, request });
+  if (ranked.length > 0) return ranked[0].model;
+  // No model here meets the built-in tools or explicit requirements. Name the plain
+  // default, as before they were ranked, so the adapter can ignore or reject them.
+  const { builtInTools, routingRequirements, ...plain } = request;
+  return getRecommendedModel(inferUseCaseFromRequest(plain), [provider], { ...context, request: plain });
 }
 
 /**
@@ -1392,19 +1430,71 @@ export function modelSupportsBuiltInTools(
   return tool === undefined ? true : (supported as readonly string[]).includes(tool);
 }
 
-/**
- * Pre-flight routing snapshot for a request.
- *
- * Gateways and agent orchestrators call this BEFORE dispatching to understand
- * what the catalog engine would do: which use-case tier the request falls into,
- * which model/provider would be selected, estimated token load, and any
- * lifecycle warnings on the target model. Pair with `metadata.useCase` on the
- * `LLMRequest` to pass the gateway's classification directly into the factory's
- * `resolveUseCase()` path so model selection stays catalog-driven at runtime.
- */
-export interface RoutingInfo {
-  /** Use case inferred from the request's tools, vision, and message length */
+export interface UseCaseDecision {
   useCase: ModelRecommendationUseCase;
+  useCaseSource: 'hint' | 'inferred' | 'cost_override';
+  /** Caller-supplied label, including for rejected hints. Cleaned and cut to 128 characters. */
+  routingHintSource?: string;
+  routingHintRejected?: 'unknown_workload' | 'incompatible' | 'low_confidence' | 'invalid_confidence'
+    /** A preferred or fallback provider's own default model was used instead of the ranking. */
+    | 'provider_default';
+}
+
+const MAX_HINT_SOURCE_LENGTH = 128;
+
+/**
+ * Resolve once for ranking and inspection. A typed workload supersedes legacy
+ * metadata. `metadata.useCase` keeps its original contract: only use-case names
+ * count, they are always honored, and the confidence floor doesn't apply.
+ */
+export function resolveRequestUseCase(
+  request: Partial<LLMRequest>,
+  policy: { costOptimization?: boolean; routingHintMinConfidence?: number } = {},
+): UseCaseDecision {
+  const inferred = inferUseCaseFromRequest(request);
+  const fallback: UseCaseDecision = policy.costOptimization && inferred === 'BALANCED'
+    ? { useCase: 'COST_EFFECTIVE', useCaseSource: 'cost_override' }
+    : { useCase: inferred, useCaseSource: 'inferred' };
+  const hint = request.routing;
+  const label = typeof hint?.source === 'string' ? {
+    routingHintSource: hint.source.slice(0, MAX_HINT_SOURCE_LENGTH).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' '),
+  } : {};
+  const rejected = (routingHintRejected: NonNullable<UseCaseDecision['routingHintRejected']>) =>
+    ({ ...fallback, ...label, routingHintRejected });
+  const workload = hint?.workload;
+  if (workload === undefined) {
+    const legacy = request.metadata?.useCase;
+    if (legacy === undefined) return fallback;
+    const useCase = typeof legacy === 'string' ? legacy.toUpperCase() as ModelRecommendationUseCase : undefined;
+    return useCase && USE_CASES.has(useCase)
+      ? { useCase, useCaseSource: 'hint', ...label } : rejected('unknown_workload');
+  }
+  if (typeof workload !== 'string') return rejected('unknown_workload');
+  let useCase: ModelRecommendationUseCase;
+  try {
+    useCase = normalizeModelWorkload(workload as ModelWorkloadClass | ModelRecommendationUseCase);
+  } catch {
+    return rejected('unknown_workload');
+  }
+  const confidence = hint?.confidence;
+  if (confidence !== undefined && (!Number.isFinite(confidence) || confidence < 0 || confidence > 1)) {
+    return rejected('invalid_confidence');
+  }
+  if ((confidence ?? 0) < (policy.routingHintMinConfidence ?? 0)) return rejected('low_confidence');
+  // Compound is a RESEARCH route with provider-hosted tools. Preserve that
+  // explicit opt-in, while ordinary functions and JSON still require TOOL_CALLING.
+  const builtInResearch = useCase === 'RESEARCH' && inferred === 'TOOL_CALLING'
+    && (request.builtInTools?.length ?? 0) > 0 && !usesFunctionTools(request) && !isStructuredRequest(request);
+  if (!builtInResearch && (inferred === 'VISION' || inferred === 'TOOL_CALLING') && useCase !== inferred) {
+    return rejected('incompatible');
+  }
+  return { useCase, useCaseSource: 'hint', ...label };
+}
+
+/** Pre-flight routing snapshot, including the classification used for ranking. */
+export interface RoutingInfo extends Omit<UseCaseDecision, 'useCaseSource'> {
+  /** How `useCase` was chosen. Always set by this package; optional so hand-built values stay valid. */
+  useCaseSource?: UseCaseDecision['useCaseSource'];
   /** Provider that would serve the request */
   provider: ProviderName;
   /** Model string that would be selected */
@@ -1470,22 +1560,24 @@ export function getRoutingInfo(
 export function getExecutableRoutingInfo(
   request: Partial<LLMRequest>,
   availableProviders: ProviderName[],
-  context: ModelSelectionContext = {}
+  context: ModelSelectionContext = {},
+  decision: UseCaseDecision = resolveRequestUseCase(request),
 ): RoutingInfo {
-  return resolveRoutingInfo(request, availableProviders, context, true);
+  return resolveRoutingInfo(request, availableProviders, context, true, decision);
 }
 
 function resolveRoutingInfo(
   request: Partial<LLMRequest>,
   availableProviders: ProviderName[],
   context: ModelSelectionContext,
-  strict: boolean
+  strict: boolean,
+  decision: UseCaseDecision = resolveRequestUseCase(request),
 ): RoutingInfo {
   if (strict && availableProviders.length === 0) throw new NoRouteError();
   const requiresTools = usesTools(request);
   const requiresVision = usesVision(request);
   const requestsStreaming = request.stream === true;
-  const useCase = inferUseCaseFromRequest(request);
+  const { useCase } = decision;
 
   const estimatedInputTokens = estimateRequestInputTokens(request);
 
@@ -1505,7 +1597,7 @@ function resolveRoutingInfo(
     const reported = (provider ?? entry?.provider ?? getProviderForCatalogModel(model)
       ?? availableProviders[0] ?? 'anthropic') as ProviderName;
     return {
-      useCase,
+      ...decision,
       provider: reported,
       model,
       catalogEntry: entry,
@@ -1523,7 +1615,7 @@ function resolveRoutingInfo(
 
   if (!best) {
     return {
-      useCase,
+      ...decision,
       provider: availableProviders[0] ?? ('anthropic' as ProviderName),
       model: '',
       catalogEntry: undefined,
@@ -1537,7 +1629,7 @@ function resolveRoutingInfo(
   }
 
   return {
-    useCase,
+    ...decision,
     provider: best.provider,
     model: best.model,
     catalogEntry: best,

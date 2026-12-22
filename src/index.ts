@@ -293,6 +293,7 @@ export interface FromEnvOverrides {
   resilienceContext?: ProviderFactoryConfig['resilienceContext'];
   defaultProvider?: ProviderFactoryConfig['defaultProvider'];
   costOptimization?: boolean;
+  routingHintMinConfidence?: number;
   enableCircuitBreaker?: boolean;
   enableRetries?: boolean;
   fallbackRules?: ProviderFactoryConfig['fallbackRules'];
@@ -367,6 +368,9 @@ export class LLMProviders {
 
     if (overrides.defaultProvider !== undefined) {
       config.defaultProvider = overrides.defaultProvider;
+    }
+    if (overrides.routingHintMinConfidence !== undefined) {
+      config.routingHintMinConfidence = overrides.routingHintMinConfidence;
     }
     if (overrides.costOptimization !== undefined) {
       config.costOptimization = overrides.costOptimization;

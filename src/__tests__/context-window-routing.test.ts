@@ -174,10 +174,10 @@ describe('context-window estimate', () => {
     expect(() => rankModels('BALANCED', ['groq'], { request: { messages: malformed.slice(0, 3) } as unknown as LLMRequest })).not.toThrow();
   });
 
-  it('does not change use-case inference: only message text counts there', () => {
+  it('counts native thinking content in input-based workload inference', () => {
     const thinking = { provider: 'anthropic', blocks: [{ type: 'thinking', thinking: 'x'.repeat(48_000), signature: 's' }] };
     const request = { messages: [{ role: 'assistant' as const, content: 'x'.repeat(10_000), providerContent: thinking }] };
-    expect(inferUseCaseFromRequest(request)).toBe('BALANCED');
+    expect(inferUseCaseFromRequest(request)).toBe('LONG_CONTEXT');
     expect(inferUseCaseFromRequest({ messages: [{ role: 'user', content: 'x'.repeat(20_000) }] })).toBe('LONG_CONTEXT');
   });
 

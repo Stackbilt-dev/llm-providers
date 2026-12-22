@@ -12,6 +12,7 @@ import type {
   ToolResult,
   ProviderContent,
 } from './types.js';
+import { copyRouting, copyRoutingRequirements, explicitRequirements } from './utils/routing-input.js';
 import { copyProviderContent } from './utils/provider-content.js';
 import { snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
@@ -99,6 +100,7 @@ export interface CanonicalLLMRequest {
    * value that isn't a positive safe integer, and catalog helpers ignore it.
    */
   inputTokenCount?: number;
+  routing?: LLMRequest['routing'];
   tools?: CanonicalTool[];
   toolMode?: CanonicalToolMode;
   builtInTools?: BuiltInTool[];
@@ -211,6 +213,8 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
   };
   // Set only when present, so existing canonical requests keep their shape.
   if (request.inputTokenCount !== undefined) canonical.inputTokenCount = request.inputTokenCount;
+  const routing = copyRouting(request.routing);
+  if (routing) canonical.routing = routing;
   return canonical;
 }
 
@@ -256,6 +260,10 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     legacy.prediction = cerebras.prediction;
   }
 
+  const requirements = explicitRequirements({ ...legacy, routingRequirements: copyRoutingRequirements(request.requirements) });
+  if (Object.keys(requirements).length > 0) legacy.routingRequirements = requirements;
+  const routing = copyRouting(request.routing);
+  if (routing) legacy.routing = routing;
   return legacy;
 }
 
@@ -308,16 +316,21 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
 
 /** Explicit canonical boundary, including messages + metadata-only requests. */
 export function normalizeCanonicalRequest(request: CanonicalLLMRequest): CanonicalLLMRequest {
-  const { metadata, ...fields } = request;
+  const { metadata, routing, requirements, ...fields } = request;
   return {
     ...fields,
+    ...(routing ? { routing: copyRouting(routing) } : {}),
     messages: request.messages.map(copyMessage),
     sampling: request.sampling ? { ...request.sampling } : undefined,
     tools: request.tools?.map(copyTool),
     builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
     output: request.output ? { ...request.output } : { kind: 'text' },
     media: request.media?.map(part => ({ ...part })),
-    requirements: request.requirements ? { ...request.requirements } : undefined,
+    requirements: requirements ? {
+      ...copyRoutingRequirements(requirements),
+      longContext: requirements.longContext,
+      builtInTools: requirements.builtInTools,
+    } : undefined,
     providerOptions: copyProviderOptions(request.providerOptions),
     metadata: metadata ? copyMetadata(metadata) : undefined,
   };
@@ -408,7 +421,7 @@ function normalizeRequirements(
   media: CanonicalMediaPart[] | undefined,
   workload: ModelRecommendationUseCase | undefined
 ): CanonicalRequirements | undefined {
-  const requirements: CanonicalRequirements = {};
+  const requirements: CanonicalRequirements = copyRoutingRequirements(request.routingRequirements) ?? {};
   const hasToolProtocol =
     (request.tools?.length ?? 0) > 0 ||
     request.messages.some(message =>

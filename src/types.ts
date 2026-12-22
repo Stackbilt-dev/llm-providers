@@ -153,6 +153,14 @@ export type ToolChoice =
   | { type: 'function'; function: { name: string } };
 
 export interface LLMRequest {
+  /** Capability constraints preserved when converting a canonical request. */
+  routingRequirements?: Pick<import('./canonical.js').CanonicalRequirements, 'vision' | 'toolCalling' | 'structuredOutput'>;
+  /** Caller classification for catalog ranking. Structural requirements take precedence. */
+  routing?: {
+    workload?: import('./model-catalog.js').ModelWorkloadClass | import('./model-catalog.js').ModelRecommendationUseCase;
+    source?: string;
+    confidence?: number;
+  };
   messages: LLMMessage[];
   model?: string;
   temperature?: number;
@@ -168,10 +176,8 @@ export interface LLMRequest {
    * `estimateCost`, which is what `quotaHook.check` receives as `estimatedCost`, and
    * `CostTracker.calculateRequestCost`). It is never sent to a provider. Where usage
    * has to be estimated because the provider reported none (Workers AI responses
-   * without usage, and streams), the estimate uses it too. It doesn't change the use
-   * case (`LONG_CONTEXT` included) or default models, which still come from message
-   * length and `maxTokens`; only `contextWindowModelSwitch`, when on, can move a
-   * provider to a larger model because of it.
+   * without usage, and streams), the estimate uses it too. It does not change workload
+   * inference, which estimates tokens from the request content.
    *
    * Must be a positive safe integer. `generateResponse`, `generateResponseStream`,
    * `generateManagedResponseStream`, `generateResponseWithTools`, `classify` and

@@ -80,7 +80,7 @@ export function getGatewayRoutePlan(
 
   return {
     // A plan for a host outside the configured set cannot be dispatched as described.
-    executable: !degradations.some(degradation => degradation.action === 'failed')
+    executable: !!routing.model && !degradations.some(degradation => degradation.action === 'failed')
       && (availableProviders === undefined || availableProviders.includes(routing.provider)),
     canonicalRequest,
     legacyRequest,
@@ -168,7 +168,12 @@ function routeDegradations(
   }
 
   if (requirements.structuredOutput) {
-    if (provider === 'cloudflare') {
+    if (!requirements.structuredOutputKind && !capabilities.supportsTools) {
+      degradations.push({
+        capability: 'structuredOutput', action: 'failed',
+        reason: 'a structured output requirement without a format needs a tool-capable model',
+      });
+    } else if (provider === 'cloudflare') {
       if (requirements.structuredOutputKind === 'json_schema' && requirements.streaming) {
         degradations.push({ capability: 'structuredOutput', action: 'failed', reason: 'Cloudflare Workers AI JSON Schema mode does not support streaming' });
       } else if (requirements.structuredOutputKind === 'json_schema' && !capabilities.supportsStructuredOutput) {
