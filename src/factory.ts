@@ -55,6 +55,7 @@ import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse } from './utils/response-cache.js';
+import { copyWithFields, materializeAccessors, snapshotCache } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -404,18 +405,42 @@ function cacheObservabilityForResponse(
   return Object.keys(cache).length > 0 ? cache : undefined;
 }
 
+function warnCacheFailure(logger: Logger, message: string): void {
+  try {
+    logger.warn(`[LLMProviderFactory] ${message}`);
+  } catch { /* Logging must not alter dispatch or reject a background write. */ }
+}
+
+// Snapshot the caller's scope before any await. Quota admission, cache identity,
+// telemetry and every tool turn must see the same tenant and cache policy.
+function copyRequest(request: LLMRequest, changes: Partial<LLMRequest> = {}): LLMRequest {
+  const result = copyWithFields(request, {
+    ...('tenantId' in changes ? {} : { tenantId: request.tenantId }),
+    ...('cache' in changes ? {} : { cache: snapshotCache(request.cache) }),
+    ...('inputTokenCount' in request ? { inputTokenCount: request.inputTokenCount } : {}),
+    ...changes,
+  });
+  carryInputTokenCountMark(request, result);
+  return result;
+}
+
+/** Removes the count from a copy, without exposing a getter on the caller's class. */
+function dropInputTokenCount(request: LLMRequest): void {
+  delete request.inputTokenCount;
+  if ('inputTokenCount' in request) {
+    Object.defineProperty(request, 'inputTokenCount', { value: undefined, enumerable: true, configurable: true, writable: true });
+  }
+}
+
 /**
  * Quota checks, hooks, cache keys and planning all see the vendor wire ID, so a
  * previously published invalid ID is checked and recorded under the same model (#112).
  */
 function withResolvedModel(request: LLMRequest): LLMRequest {
-  // Checked at entry so a bad value fails before the cache or any provider.
-  assertInputTokenCount(request.inputTokenCount);
-  if (!request.model) return request;
-  const model = resolveModelId(request.model);
-  if (model === request.model) return request;
-  const resolved = { ...request, model };
-  carryInputTokenCountMark(request, resolved);
+  const model = request.model;
+  const resolved = copyRequest(request, model ? { model: resolveModelId(model) } : {});
+  // Check the same value used by routing, before the cache or any provider.
+  assertInputTokenCount(resolved.inputTokenCount);
   return resolved;
 }
 
@@ -623,13 +648,18 @@ export class LLMProviderFactory {
     }
 
     if (this.config.responseCache && responseCacheKey !== undefined) {
+      // Parser and adapter errors can quote the cache value, so report only the stage.
+      let failure = 'storage error';
       try {
         const cached = await this.config.responseCache.get(responseCacheKey!);
         if (cached !== null) {
+          failure = 'invalid JSON';
           const parsed: unknown = JSON.parse(cached);
+          failure = 'invalid entry';
           if (!isCachedResponse(parsed) || !this.providers.has(parsed.provider)) {
             throw new Error('Invalid cached response envelope');
           }
+          failure = 'quota check error';
           // A cached completion does not authorize access for a denied tenant.
           await this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0);
           const cache = mergeCacheObservability(parsed.cache, {
@@ -659,12 +689,12 @@ export class LLMProviderFactory {
             factory: {
               status: 'error',
               key: responseCacheKey,
-              error: (err as Error).message,
+              error: `Response cache read failed: ${failure}`,
             }
           },
           timestamp: Date.now(),
         });
-        this.logger.warn('[LLMProviderFactory] Response cache get failed, proceeding without cache:', (err as Error).message);
+        warnCacheFailure(this.logger, `Response cache read failed: ${failure}, proceeding without cache`);
       }
     }
 
@@ -914,16 +944,22 @@ export class LLMProviderFactory {
         // echoing an unknown effort from an untyped caller); it would miss forever.
         if (this.config.responseCache && responseCacheKey !== undefined) {
           if (isCachedResponse(response as unknown)) {
-            this.config.responseCache.put(
-              responseCacheKey!,
-              JSON.stringify(response),
-              this.config.responseCacheDefaultTtl
-            ).catch((err: unknown) => {
-              this.logger.warn('[LLMProviderFactory] Response cache put failed:', (err as Error).message);
-            });
+            // A synchronous adapter/serialization failure must not trigger
+            // fallback after a successful provider call.
+            const onWriteError = () => warnCacheFailure(this.logger, 'Response cache write failed');
+            try {
+              // An untyped adapter may return nothing from a write that succeeded.
+              Promise.resolve(this.config.responseCache.put(
+                responseCacheKey,
+                JSON.stringify(response),
+                this.config.responseCacheDefaultTtl
+              )).catch(onWriteError);
+            } catch {
+              onWriteError();
+            }
           } else {
             const error = 'Response envelope is not cacheable';
-            this.logger.warn(`[LLMProviderFactory] ${error}; skipping cache write`);
+            warnCacheFailure(this.logger, `${error}, skipping cache write`);
             try {
               this.hooks.onCache?.({
                 provider: providerName,
@@ -1044,8 +1080,7 @@ export class LLMProviderFactory {
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
     request = withResolvedModel(request);
-    const planRequest: LLMRequest = { ...request, stream: true };
-    carryInputTokenCountMark(request, planRequest);
+    const planRequest = copyRequest(request, { stream: true });
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
     const providerModels = selectionPlan.providerModels;
@@ -1160,9 +1195,14 @@ export class LLMProviderFactory {
     toolExecutor: ToolExecutor,
     opts: ToolLoopOptions = {}
   ): Promise<LLMResponse> {
+    // Tenant, cache policy and the starting messages are fixed for the whole loop.
+    // Everything else is read from the caller's request each turn, so `onIteration`
+    // can still change it.
+    const scope = { tenantId: request.tenantId, cache: snapshotCache(request.cache) };
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
     let messages = [...request.messages];
+    const callerMessageCount = messages.length;
 
     let lastResponseCost = 0;
 
@@ -1191,11 +1231,11 @@ export class LLMProviderFactory {
       // count plus an estimate of only the appended messages.
       // A sum past the safe-integer range drops the count rather than throwing
       // after earlier iterations were billed.
-      const iterationRequest: LLMRequest = { ...request, messages };
-      if (iteration > 0 && request.inputTokenCount !== undefined) {
-        const appended = messages.slice(request.messages.length);
-        const count = addToInputTokenCount(request.inputTokenCount, estimateRequestInputTokens({ messages: appended }));
-        if (count === undefined) delete iterationRequest.inputTokenCount;
+      const iterationRequest = copyRequest(request, { ...scope, messages });
+      if (iteration > 0 && iterationRequest.inputTokenCount !== undefined) {
+        const appended = messages.slice(callerMessageCount);
+        const count = addToInputTokenCount(iterationRequest.inputTokenCount, estimateRequestInputTokens({ messages: appended }));
+        if (count === undefined) dropInputTokenCount(iterationRequest);
         else {
           iterationRequest.inputTokenCount = count;
           markInputTokenCountPartlyEstimated(iterationRequest);
@@ -1334,22 +1374,21 @@ export class LLMProviderFactory {
           systemPrompt,
           seed: options.seed
         }
-      : {
-          ...input,
+      : copyRequest(input, {
           model: options.model ?? input.model,
           temperature: options.temperature ?? input.temperature ?? 0,
           maxTokens: options.maxTokens ?? input.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt: options.systemPrompt ?? input.systemPrompt ?? systemPrompt,
           seed: options.seed ?? input.seed
-        };
+        });
     // The caller's count can't include a system prompt classify supplies (it may
     // hold the whole JSON schema), so add an estimate of it. Replacing the
     // caller's own prompt still adds, which can only overcount.
     if (typeof input !== 'string' && request.inputTokenCount !== undefined && request.systemPrompt !== input.systemPrompt) {
-      assertInputTokenCount(input.inputTokenCount);
-      const count = addToInputTokenCount(input.inputTokenCount, Math.ceil((request.systemPrompt ?? '').length / 4));
-      if (count === undefined) delete request.inputTokenCount;
+      assertInputTokenCount(request.inputTokenCount);
+      const count = addToInputTokenCount(request.inputTokenCount, Math.ceil((request.systemPrompt ?? '').length / 4));
+      if (count === undefined) dropInputTokenCount(request);
       else {
         request.inputTokenCount = count;
         markInputTokenCountPartlyEstimated(request);
@@ -2491,11 +2530,8 @@ export class LLMProviderFactory {
     providerModels: Map<string, string>
   ): LLMRequest {
     const model = providerModels.get(providerName);
-    if (!model) {
-      return request;
-    }
-
-    return { ...request, model };
+    // Quota admission, dispatch and adapter retries must all see the same values.
+    return materializeAccessors(copyRequest(request, model ? { model } : {}));
   }
 
   private applyFallbackDecision(

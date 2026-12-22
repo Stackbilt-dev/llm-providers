@@ -1,25 +1,44 @@
 import { isValidProviderContent } from './provider-content.js';
 import type { LLMRequest, LLMResponse } from '../types.js';
 
+// Hidden fields can affect dispatch while disappearing from JSON. Getters can
+// return different values after the cache lookup. Skip such identities.
+// Inside a JSON Schema, hidden properties are only library markers (Zod 4 adds
+// `~standard`, TypeBox 1 `~kind`). Providers receive its JSON, which omits them.
+function hasOpaqueFields(value: object, inSchema = false): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  const array = Array.isArray(value);
+  if (array && prototype !== Array.prototype) return true;
+  if (!array && prototype !== Object.prototype && prototype !== null) return true;
+  return Reflect.ownKeys(value).some(key => {
+    if (typeof key === 'symbol') return true;
+    if (array && key === 'length') return false;
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (inSchema && descriptor && !descriptor.enumerable && key !== 'toJSON') return false;
+    return !descriptor?.enumerable || !('value' in descriptor);
+  });
+}
+
+const SCHEMA_PATH = /^\.request(\.tools\.\d+\.function\.parameters|\.response_format\.json_schema\.schema)$/;
+
 // Reject values JSON would silently omit/coerce, rather than aliasing requests.
-function stableJson(value: unknown, ancestors = new Set<object>()): string {
+// `path` is null inside a JSON Schema.
+function stableJson(value: unknown, path: string | null = '', ancestors = new Set<object>()): string {
   if (value === null) return 'null';
   if (typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
   if (typeof value !== 'object' || ancestors.has(value)) throw new Error('Non-JSON cache identity');
-  const prototype = Object.getPrototypeOf(value);
-  if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) {
-    throw new Error('Non-JSON cache identity');
-  }
-  if (Object.getOwnPropertySymbols(value).length) throw new Error('Non-JSON cache identity');
+  if (path !== null && SCHEMA_PATH.test(path)) path = null;
+  if (hasOpaqueFields(value, path === null)) throw new Error('Non-JSON cache identity');
+  const child = (key: string | number) => path === null ? null : `${path}.${key}`;
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      return '[' + Array.from(value, item => stableJson(item, ancestors)).join(',') + ']';
+      return '[' + Array.from(value, (item, index) => stableJson(item, child(index), ancestors)).join(',') + ']';
     }
     const record = value as Record<string, unknown>;
     return '{' + Object.keys(record).filter(key => record[key] !== undefined).sort()
-      .map(key => JSON.stringify(key) + ':' + stableJson(record[key], ancestors)).join(',') + '}';
+      .map(key => JSON.stringify(key) + ':' + stableJson(record[key], child(key), ancestors)).join(',') + '}';
   } finally {
     ancestors.delete(value);
   }
@@ -32,12 +51,16 @@ export async function deriveResponseCacheKey(
 ): Promise<string | undefined> {
   if (request.cache?.strategy === 'off' || request.cache?.strategy === 'provider-prefix') return undefined;
   try {
-    const { requestId, gatewayMetadata, cache, ...semanticRequest } = request;
+    if (hasOpaqueFields(request)) return undefined;
+    const { requestId, gatewayMetadata, cache, tenantId, ...semanticRequest } = request;
+    if (gatewayMetadata && hasOpaqueFields(gatewayMetadata)) return undefined;
     // Custom gateway metadata may influence routing; exclude only tracing/cache controls.
     const identity = stableJson({
       // v3 (1.25.0): entries from earlier versions lack providerContent, so they
       // are not reused.
-      version: 3, namespace, routing, request: semanticRequest,
+      // Hash the tenant independently. Old entries may have lost a tenant
+      // getter in the spread and landed in the anonymous namespace.
+      version: 3, namespace, routing, tenantId: tenantId ?? null, request: semanticRequest,
       callerKey: cache?.key ?? null,
       gatewayCustomMetadata: gatewayMetadata?.customMetadata ?? null,
     });

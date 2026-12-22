@@ -9,6 +9,54 @@ afterEach(() => vi.restoreAllMocks());
 const messages = [{ role: 'user' as const, content: 'hello' }];
 
 describe('explicit normalization boundaries', () => {
+  it('takes a single snapshot of canonical metadata and nested cache hints', () => {
+    let metadataReads = 0, tenantReads = 0, strategyReads = 0;
+    const input = {
+      messages,
+      get metadata() {
+        metadataReads++;
+        return {
+          get tenantId() { return tenantReads++ ? 'b' : 'a'; },
+          cache: { get strategy() { return strategyReads++ ? 'response' as const : 'off' as const; } },
+        };
+      },
+    };
+    const canonical = normalizeCanonicalRequest(input);
+    expect(canonical.metadata?.cache?.strategy).toBe('off');
+    expect(canonicalToLLMRequest(canonical)).toMatchObject({ tenantId: 'a', cache: { strategy: 'off' } });
+    expect([metadataReads, tenantReads, strategyReads]).toEqual([1, 1, 1]);
+  });
+
+  it('returns a plain, editable copy of frozen or accessor-backed input', () => {
+    let reads = 0;
+    const canonical = normalizeCanonicalRequest(Object.freeze({
+      messages, model: 'a', get system() { return `s${reads++}`; },
+      metadata: Object.freeze({ requestId: 'r1' }),
+    }));
+    expect([canonical.system, canonical.system]).toEqual(['s0', 's0']);
+    canonical.model = 'b';
+    canonical.metadata!.requestId = 'r2';
+    expect(canonical).toMatchObject({ model: 'b', metadata: { requestId: 'r2' } });
+    expect(Object.keys(canonical.metadata!)).toEqual(['requestId', 'custom']);
+  });
+
+  it('adds and drops no keys on ordinary metadata', () => {
+    const canonical = normalizeCanonicalRequest({
+      messages, metadata: { requestId: undefined, tenantId: 'a', cache: { strategy: 'off' }, custom: { a: 1 } },
+    });
+    expect(canonical.metadata).toStrictEqual({ requestId: undefined, tenantId: 'a', cache: { strategy: 'off' }, custom: { a: 1 } });
+    expect(canonicalToLLMRequest(canonical).cache).toStrictEqual({ strategy: 'off' });
+  });
+
+  it('preserves accessor-backed tenant and cache policy through canonical normalization', () => {
+    class Scope {
+      get tenantId() { return 'tenant'; }
+      get cache() { return { strategy: 'off' as const }; }
+    }
+    const normalized = normalizeCanonicalRequest({ messages, metadata: new Scope() });
+    expect(canonicalToLLMRequest(normalized)).toMatchObject({ tenantId: 'tenant', cache: { strategy: 'off' } });
+  });
+
   it('preserves canonical identity and cache hints on minimal metadata-only input', () => {
     const request = { messages, metadata: {
       tenantId: 'tenant', requestId: 'request', cache: { strategy: 'off' as const }, custom: { trace: 'id' },
