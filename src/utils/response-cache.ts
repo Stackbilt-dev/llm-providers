@@ -45,6 +45,7 @@ export async function deriveResponseCacheKey(
   try {
     if (hasOpaqueFields(request)) return undefined;
     const { requestId, gatewayMetadata, cache, tenantId, ...semanticRequest } = request;
+    if (gatewayMetadata && hasOpaqueFields(gatewayMetadata)) return undefined;
     // Custom gateway metadata may influence routing; exclude only tracing/cache controls.
     const identity = stableJson({
       // v3 (1.25.0): entries from earlier versions lack providerContent, so they

@@ -1,12 +1,22 @@
 import type { CacheHints } from '../types.js';
 
-// Preserve hidden fields and prototypes without invoking getters on the fields
-// we replace. A spread would read a tenant getter twice, or drop it entirely.
+// Keep accessors lazy and visible to the cache bypass check. They must run on
+// the original receiver (e.g. a private field or a WeakMap keyed by the input).
+// Never invoke a getter for an explicitly replaced field, such as tenantId.
 export function copyWithFields<T extends object>(source: T, fields: Partial<T>): T {
-  return Object.create(Object.getPrototypeOf(source), {
-    ...Object.getOwnPropertyDescriptors(source),
-    ...Object.getOwnPropertyDescriptors(fields),
-  });
+  const copy = Object.create(Object.getPrototypeOf(source), Object.getOwnPropertyDescriptors(fields));
+  const seen = new Set(Reflect.ownKeys(fields));
+  for (let obj: object | null = source; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
+    for (const key of Reflect.ownKeys(obj)) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+      if (!descriptor || (obj !== source && !descriptor.get)) continue;
+      if (descriptor.get) descriptor.get = descriptor.get.bind(source);
+      Object.defineProperty(copy, key, descriptor);
+    }
+  }
+  return copy;
 }
 
 export function snapshotCache(cache?: CacheHints): CacheHints | undefined {

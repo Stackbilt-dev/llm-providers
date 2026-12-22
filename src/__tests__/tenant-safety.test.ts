@@ -38,6 +38,50 @@ beforeEach(() => {
 });
 
 describe('response cache isolation', () => {
+  it('keeps the original receiver of a class getter backed by a private field', async () => {
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockRestore();
+    const run = vi.fn().mockResolvedValue({ response: 'answer' });
+    const { factory, cache } = setup({ cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0 } });
+    class Input {
+      model = request.model;
+      messages = request.messages;
+      #secret = 'private instructions';
+      get systemPrompt() { return this.#secret; }
+    }
+    expect((await factory.generateResponse(new Input())).message).toBe('answer');
+    expect(run.mock.calls[0][1].messages[0]).toMatchObject({ role: 'system', content: 'private instructions' });
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it('reads an own messages getter against the original WeakMap key', async () => {
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockRestore();
+    const run = vi.fn().mockResolvedValue({ response: 'answer' });
+    const { factory, cache } = setup({ cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0 } });
+    const messages = new WeakMap<object, LLMRequest['messages']>();
+    const input = { model: request.model, get messages() { return messages.get(this)!; } };
+    messages.set(input, request.messages);
+    expect((await factory.generateResponse(input)).message).toBe('answer');
+    expect(run.mock.calls[0][1].messages).toContainEqual({ role: 'user', content: 'Private prompt' });
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it('bypasses the factory cache for accessor-backed Gateway routing metadata', async () => {
+    vi.mocked(CloudflareProvider.prototype.generateResponse).mockRestore();
+    const run = vi.fn().mockResolvedValue({ response: 'answer' });
+    const { factory, cache } = setup({
+      cloudflare: { ai: { run } as unknown as Ai, gateway: { id: 'test' }, maxRetries: 0 },
+    });
+    let reads = 0;
+    const gatewayMetadata = { get customMetadata() { return { route: reads++ ? 'b' : 'a' }; } };
+    await factory.generateResponse({ ...request, gatewayMetadata });
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+    expect(run.mock.calls[0][2].gateway.metadata.route).toBe('a');
+    expect(reads).toBe(1);
+  });
+
   it('uses the same tenant for the key, quota admission and cache hooks', async () => {
     const check = vi.fn().mockResolvedValue({ allowed: true });
     const onCache = vi.fn();
