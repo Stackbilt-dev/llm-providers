@@ -161,7 +161,9 @@ describe('HTTP AI Gateway cache observability', () => {
   ] as const)('refuses %s without retrying', async (_name, redirect, statusCode) => {
     mockFetch.mockImplementation(async () => redirect());
     const provider = new OpenAIProvider({ ...config, maxRetries: 2, enableCircuitBreaker: false });
-    await expect(provider.generateResponse(request)).rejects.toMatchObject({ statusCode, retryable: false });
+    await expect(provider.generateResponse(request)).rejects.toMatchObject({
+      statusCode, retryable: false, message: expect.stringContaining('returned a redirect'),
+    });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const stream = await provider.streamResponse(request).catch(error => error);
     await expect(stream instanceof Error ? Promise.reject(stream) : stream.getReader().read())
