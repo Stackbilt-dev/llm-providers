@@ -24,7 +24,7 @@ import { CircuitBreaker } from '../utils/circuit-breaker.js';
 import { CostTracker } from '../utils/cost-tracker.js';
 import { createProviderStream, type ProviderStreamOptions } from '../utils/provider-stream.js';
 import { defaultResilienceContext } from '../utils/resilience-context.js';
-import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError } from '../errors.js';
+import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError, LLMErrorFactory } from '../errors.js';
 import { assertInputTokenCount, isValidInputTokenCount } from '../utils/input-token-count.js';
 
 /** Per-provider path suffix on the Cloudflare AI Gateway base URL. */
@@ -194,7 +194,8 @@ export abstract class BaseProvider implements LLMProvider {
       const response = await fetch(url, {
         ...options,
         // Custom metadata headers could otherwise follow a cross-origin redirect.
-        ...(this.cfGatewayActive ? { redirect: 'error' as const } : {}),
+        // Workers rejects 'error' without a compatibility flag, so redirects are refused below.
+        ...(this.cfGatewayActive ? { redirect: 'manual' as const } : {}),
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
@@ -205,6 +206,13 @@ export abstract class BaseProvider implements LLMProvider {
 
       clearTimeout(timeoutId);
       callerSignal?.removeEventListener('abort', forwardAbort);
+      // Browsers hide a manual redirect's status behind an 'opaqueredirect' response.
+      if (this.cfGatewayActive && ((response.type as string) === 'opaqueredirect'
+        || (response.status >= 300 && response.status < 400))) {
+        void response.body?.cancel().catch(() => {});
+        throw LLMErrorFactory.fromHttpResponse(this.name, response.status, undefined,
+          'AI Gateway returned a redirect, which is not followed');
+      }
       return response;
     } catch (error) {
       clearTimeout(timeoutId);
