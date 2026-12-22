@@ -527,8 +527,8 @@ const info = getRoutingInfo(
 );
 
 // info.useCase              → 'TOOL_CALLING'
-// info.provider             → 'cerebras'
-// info.model                → 'zai-glm-4.7'
+// info.provider             → 'cloudflare'
+// info.model                → '@cf/zai-org/glm-5.3-flash'
 // info.estimatedInputTokens → heuristic count
 // info.modelLifecycle       → 'active'
 // info.deprecationWarning   → undefined (or a warning string for non-active models)
@@ -553,7 +553,7 @@ const info = llm.getRoutingInfo(request);
 const response = await llm.generateResponse(request);
 ```
 
-- `routing.workload` accepts `ModelWorkloadClass` and `ModelRecommendationUseCase`, and wins over `metadata.useCase` when supplied, even if rejected. `metadata.useCase` keeps its original behavior: it accepts only `ModelRecommendationUseCase` names, is always honored, and ignores the confidence floor and the precedence rules below. Use a non-sensitive source label; it is reported with control characters replaced, cut to 128 characters.
+- `routing.workload` accepts `ModelWorkloadClass` and `ModelRecommendationUseCase`, and wins over `metadata.useCase` when supplied, even if rejected. `metadata.useCase` keeps its original behavior: it accepts only `ModelRecommendationUseCase` names, and ignores the confidence floor and the precedence of vision, tools and structured output below. Like any hint, it doesn't change a pin or a preferred provider's own default model. Use a non-sensitive source label; it is reported with control characters replaced, cut to 128 characters.
 - The optional confidence floor and the hint's confidence each range from 0 to 1. Unscored hints count as zero. The client reports rejected hints in `routingHintRejected` as `unknown_workload`, `invalid_confidence`, `low_confidence`, `incompatible`, or `provider_default` when a preferred or fallback provider's own default model was used instead.
 - Vision takes priority, followed by tools (including built-ins and history) and structured output. A conflicting hint cannot replace these classifications. An explicit `RESEARCH` hint remains compatible with built-in tools alone, so it can select Groq Compound. Hints leave fallback limits, strict reasoning and context checks in force. A pin or a preferred provider's structural default takes precedence over catalog ranking.
 - Canonical `requirements.vision`, `toolCalling` and `structuredOutput` survive conversion as `LLMRequest.routingRequirements`. Explicit routing requirements and named built-ins limit which models the factory can select, including preferred providers and fallback rules. Requirements that the request's own tools, images or output format already imply change nothing. A pinned catalog model that lacks an explicit requirement throws `NoRouteError`; pinned models outside the catalog are sent as they are. Structured output without an output format uses tool support as a proxy and does not itself request native schema enforcement.

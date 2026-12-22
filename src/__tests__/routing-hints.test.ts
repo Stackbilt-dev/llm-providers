@@ -177,6 +177,29 @@ describe('routing hints', () => {
     expect(openai.mock.calls[0][0].model).toBe('gpt-custom-ft');
   });
 
+  it.each([
+    ['an explicit requirement', { routingRequirements: { toolCalling: true } }],
+    ['a named built-in tool', { builtInTools: [{ type: 'web_search' }] }],
+  ] as [string, Partial<LLMRequest>][])('ignores a fallback rule whose model may lack %s', async (_name, extra) => {
+    const llm = new LLMProviders({
+      groq: { apiKey: 'fake', maxRetries: 0 }, openai: { apiKey: 'fake', maxRetries: 0 },
+      preferredProvider: 'groq', stateScope: 'client',
+      fallbackRules: [{ condition: 'error', fallbackProvider: 'openai', fallbackModel: 'gpt-custom-ft' }],
+    });
+    const groq = vi.spyOn(GroqProvider.prototype, 'generateResponse').mockRejectedValue(new Error('server error'));
+    const openai = vi.spyOn(OpenAIProvider.prototype, 'generateResponse').mockRejectedValue(new Error('server error'));
+    await expect(llm.generateResponse({ ...request, ...extra })).rejects.toThrow('server error');
+    expect(groq).toHaveBeenCalledTimes(1);
+    expect(openai.mock.calls.map(([sent]) => sent.model)).toEqual(extra.builtInTools ? [] : ['gpt-4o-mini']);
+  });
+
+  it('keeps a model against the long-context rule with metadata.useCase', () => {
+    const llm = new LLMProviders({ anthropic, openai: { apiKey: 'fake' }, stateScope: 'client' });
+    const input: LLMRequest = { ...request, systemPrompt: 'x'.repeat(20_000) };
+    expect(llm.getRoutingInfo(input)).toMatchObject({ useCase: 'LONG_CONTEXT', model: 'claude-sonnet-4-6' });
+    expect(llm.getRoutingInfo({ ...input, metadata: { useCase: 'BALANCED' } }).model).toBe('gpt-4o-mini');
+  });
+
   it('sends a pin outside the catalog despite an explicit requirement', () => {
     const llm = new LLMProviders({ openai: { apiKey: 'fake' }, stateScope: 'client' });
     expect(llm.getRoutingInfo({ ...request, model: 'gpt-custom-ft', routingRequirements: { toolCalling: true } }))
