@@ -70,28 +70,6 @@ export function copyKnownFields<T extends object>(source: T, keys: ReadonlyArray
   return { ...fields, ...known } as T;
 }
 
-/**
- * A plain copy of an open record, such as caller metadata. Enumerable own values are
- * copied as a spread would. Hidden values and class getters stay readable but hidden,
- * so the copy doesn't put them into JSON or logs.
- */
-export function copyOpenRecord(source: Record<string, unknown>): Record<string, unknown> {
-  const copy = { ...source };
-  const seen = new Set(Reflect.ownKeys(copy));
-  for (let obj: object | null = source; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
-    for (const key of Reflect.ownKeys(obj)) {
-      if (seen.has(key)) continue;
-      seen.add(key);
-      // `__proto__` is an inherited getter on another realm's Object.prototype.
-      if (obj !== source && (key === '__proto__' || !Object.getOwnPropertyDescriptor(obj, key)?.get)) continue;
-      try {
-        Object.defineProperty(copy, key, { value: Reflect.get(source, key), enumerable: false, configurable: true, writable: true });
-      } catch { /* A spread never ran this getter, so its failure must not matter. */ }
-    }
-  }
-  return copy;
-}
-
 type Copy = (value: unknown) => unknown;
 const same: Copy = value => value;
 const list = (copy: Copy): Copy => value => Array.isArray(value) ? Array.from(value, copy) : value;

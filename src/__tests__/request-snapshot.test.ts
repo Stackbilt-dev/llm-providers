@@ -66,26 +66,35 @@ describe('canonical requests keep getter and hidden fields (#187)', () => {
     expect(reads).toEqual({ messages: 1, system: 1 });
   });
 
-  it.each([['class getter', viaGetters], ['non-enumerable', viaHidden]] as const)('keeps %s values in open records readable without exposing them', (_shape, wrap) => {
+  it.each([['class getter', viaGetters], ['non-enumerable', viaHidden]] as const)('keeps a %s toolMode and routing hint', (_shape, wrap) => {
     const input = {
-      messages: [],
-      toolMode: wrap({ toolName: 'f' }),
-      providerOptions: { groq: wrap({ a: 1 }), nvidia: wrap({ a: 1 }), openai: wrap({ a: 1 }), anthropic: wrap({ a: 1 }) },
-      metadata: { custom: wrap({ useCase: 'BALANCED', trace: 't' }) },
+      messages: [], toolMode: wrap({ toolName: 'f' }), metadata: { custom: wrap({ useCase: 'BALANCED' }) },
     } as unknown as CanonicalLLMRequest;
     const result = normalizeCanonicalRequest(input);
     expect(result.toolMode).toStrictEqual({ toolName: 'f' });
-    for (const name of ['groq', 'nvidia', 'openai', 'anthropic'] as const) expect(result.providerOptions![name]!.a).toBe(1);
-    expect(result.metadata!.custom!.trace).toBe('t');
-    expect(JSON.stringify(result.metadata!.custom)).toBe('{}');
-    expect(canonicalToLLMRequest(result).metadata!.useCase).toBe('BALANCED');
+    expect(canonicalToLLMRequest(result).metadata).toStrictEqual({ useCase: 'BALANCED' });
     expect(normalizeLLMRequest({ messages: [], metadata: wrap({ useCase: 'balanced' }) } as LLMRequest).workload).toBe('BALANCED');
   });
 
-  it('ignores a failing getter that a plain copy would not have run', () => {
-    class Custom { a = 1; get broken(): string { throw new Error('unavailable'); } }
-    const custom = normalizeCanonicalRequest({ messages: [], metadata: { custom: new Custom() as unknown as Record<string, unknown> } }).metadata!.custom!;
-    expect(custom).toStrictEqual({ a: 1 });
+  it('copies custom metadata and open provider options without running unrelated getters', () => {
+    const read = vi.fn();
+    class Open {
+      a = 1;
+      get other() { return read(); }
+      get [Symbol.toStringTag]() { return read(); }
+    }
+    const open = () => new Open() as unknown as Record<string, unknown>;
+    const result = normalizeCanonicalRequest({
+      messages: [], metadata: { custom: open() },
+      providerOptions: { groq: open(), nvidia: open(), openai: open(), anthropic: open() },
+    });
+    const { groq, nvidia, openai, anthropic } = result.providerOptions!;
+    const legacy = normalizeLLMRequest({ messages: [], metadata: open() }).metadata!.custom;
+    for (const copy of [result.metadata!.custom, legacy, groq, nvidia, openai, anthropic]) {
+      expect(copy).toStrictEqual({ a: 1 });
+      expect(Reflect.ownKeys(copy!)).toEqual(['a']);
+    }
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('does not copy prototype-named keys from metadata, and keeps schema markers hidden', () => {
@@ -318,6 +327,23 @@ describe('quota hooks get the caller\'s own metadata (#187)', () => {
     expect(sent).toHaveLength(1);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]).toBe(second.metadata);
+  });
+
+  it('caches canonical requests whose custom metadata has getters or hidden values', async () => {
+    class User { plan = 'pro'; get label() { return 'A'; } get useCase() { return 'BALANCED'; } }
+    const hidden = () => Object.defineProperty({ plan: 'pro' }, 'secret', { value: 1 });
+    for (const custom of [() => new User() as unknown as Record<string, unknown>, hidden]) {
+      for (const convert of [
+        () => normalizeCanonicalRequest({ model: claude, messages: [{ role: 'user', content: 'x' }], metadata: { custom: custom() } }),
+        () => normalizeLLMRequest({ model: claude, messages: [{ role: 'user', content: 'x' }], metadata: custom() }),
+      ]) {
+        const { factory, sent } = setupHooks(true);
+        await factory.generateResponse(canonicalToLLMRequest(convert()));
+        await new Promise(resolve => setTimeout(resolve, 5));
+        await factory.generateResponse(canonicalToLLMRequest(convert()));
+        expect(sent).toHaveLength(1);
+      }
+    }
   });
 
   it('settles metadata.useCase before a cache lookup', async () => {

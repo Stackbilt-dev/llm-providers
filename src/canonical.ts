@@ -14,7 +14,7 @@ import type {
 } from './types.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements } from './utils/routing-input.js';
 import { copyProviderContent } from './utils/provider-content.js';
-import { copyKnownFields, copyOpenRecord, snapshotCache } from './utils/request-scope.js';
+import { copyKnownFields, snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -175,7 +175,7 @@ export function normalizeLLMRequest(request: LLMRequest | CanonicalLLMRequest): 
 
 /** Explicit legacy boundary; nested metadata is always caller custom metadata. */
 export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest {
-  const legacyMetadata = copyRecord(request.metadata);
+  const legacyMetadata = copyCustomMetadata(request.metadata);
   const systemMessages = request.messages.filter(message => message.role === 'system');
   const output = normalizeOutputFormat(request.response_format);
   const media = request.images?.map(imageToMediaPart);
@@ -220,7 +220,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
 
 export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest {
   const metadata = request.metadata;
-  const customMetadata = copyRecord(metadata?.custom) ?? {};
+  const customMetadata = copyCustomMetadata(metadata?.custom) ?? {};
   if (request.workload && customMetadata.useCase === undefined) {
     customMetadata.useCase = request.workload;
   }
@@ -242,7 +242,7 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     requestId: metadata?.requestId,
     gatewayMetadata: metadata?.gateway,
     cache: snapshotCache(metadata?.cache),
-    metadata: Reflect.ownKeys(customMetadata).length > 0 ? customMetadata : undefined,
+    metadata: Object.keys(customMetadata).length > 0 ? customMetadata : undefined,
   };
   if (request.inputTokenCount !== undefined) legacy.inputTokenCount = request.inputTokenCount;
 
@@ -347,7 +347,7 @@ function copyMetadata(metadata: NonNullable<CanonicalLLMRequest['metadata']>): N
   return {
     ...copy,
     ...('cache' in copy ? { cache: snapshotCache(copy.cache) } : {}),
-    custom: copyRecord(copy.custom),
+    custom: copyCustomMetadata(copy.custom),
   };
 }
 
@@ -510,7 +510,19 @@ function mediaPartToImage(part: CanonicalMediaPart): LLMImageInput {
 }
 
 function copyRecord(value: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  return value ? copyOpenRecord(value) : undefined;
+  return value ? { ...value } : undefined;
+}
+
+// `useCase` is the only custom field this package reads, so keep it from a getter or
+// hidden property too. Copying other hidden values would run unrelated getters, and
+// keeping them hidden would make the request uncacheable.
+function copyCustomMetadata(custom: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const copy = copyRecord(custom);
+  if (custom && copy && !Object.hasOwn(copy, 'useCase')) {
+    const { useCase } = custom;
+    if (useCase !== undefined) copy.useCase = useCase;
+  }
+  return copy;
 }
 
 function copyProviderOptions(options: CanonicalProviderOptions | undefined): CanonicalProviderOptions | undefined {
