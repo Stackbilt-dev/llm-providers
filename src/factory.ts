@@ -55,7 +55,7 @@ import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
-import { copyWithFields, materializeAccessors, snapshotCache } from './utils/request-scope.js';
+import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -635,7 +635,15 @@ export class LLMProviderFactory {
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
     request = withResolvedModel(request);
+    // Copy before the first await. Cacheability is judged on the original, where
+    // getters and hidden fields are still visible.
     const snapshot = this.config.responseCache ? snapshotCacheableRequest(request) : undefined;
+    // Quota hooks get the caller's own metadata, never the copy made for hashing.
+    request = snapshot
+      ? copyRequest(snapshot, 'metadata' in snapshot ? { metadata: request.metadata } : {})
+      : snapshotRequest(request);
+    // `metadata` stays live, so settle its routing hint before the first await.
+    const decision = resolveRequestUseCase(rankingRequest(snapshot ?? request), this.config);
     const responseCacheKey = snapshot ? await deriveResponseCacheKey(
       snapshot, this.config.responseCacheNamespace ?? '', {
         providers: Object.entries({
@@ -655,7 +663,7 @@ export class LLMProviderFactory {
         routingClassifierVersion: 2,
         // The hint reaches dispatch only through this. Its source and score would
         // otherwise split identical requests across entries.
-        routingUseCase: resolveRequestUseCase(rankingRequest(snapshot), this.config).useCase,
+        routingUseCase: decision.useCase,
         defaultVisionModel: this.config.defaultVisionModel,
         fallbackRules: this.fallbackRules,
         // Undefined when off, so keys for the default config are unchanged.
@@ -664,8 +672,6 @@ export class LLMProviderFactory {
         contextWindowPinCheck: this.config.contextWindowPinCheck === true ? true : undefined,
       }
     ) : undefined;
-    // Dispatch exactly what was hashed, whatever the caller has edited since.
-    if (snapshot && responseCacheKey !== undefined) request = snapshot;
 
     if (this.config.responseCache && responseCacheKey === undefined) {
       // Explicit bypass strategies and non-hashable identities (e.g. a Date in
@@ -734,7 +740,7 @@ export class LLMProviderFactory {
       }
     }
 
-    const selectionPlan = this.buildProviderPlan(request);
+    const selectionPlan = this.buildProviderPlan(request, decision);
     const providerChain = selectionPlan.chain;
     const providerModels = selectionPlan.providerModels;
     const requestedModel = providerChain[0] ? providerModels.get(providerChain[0]) : undefined;
@@ -1115,7 +1121,7 @@ export class LLMProviderFactory {
   }
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
-    request = withResolvedModel(request);
+    request = snapshotRequest(withResolvedModel(request));
     const planRequest = copyRequest(request, { stream: true });
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
@@ -1228,9 +1234,9 @@ export class LLMProviderFactory {
     toolExecutor: ToolExecutor,
     opts: ToolLoopOptions = {}
   ): Promise<LLMResponse> {
-    // Tenant, cache policy and the starting messages are fixed for the whole loop.
-    // Everything else is read from the caller's request each turn, so `onIteration`
-    // can still change it.
+    // Tenant and cache policy are fixed for the whole loop. Everything else, including
+    // the starting messages' contents and the Gateway cache key, is read from the
+    // caller's request at the start of each turn, so `onIteration` can still change it.
     const scope = { tenantId: request.tenantId, cache: snapshotCache(request.cache) };
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
@@ -1595,13 +1601,15 @@ export class LLMProviderFactory {
   /**
    * Build provider chain and provider-specific default models from the catalog.
    */
-  private buildProviderPlan(request: LLMRequest): ProviderSelectionPlan {
+  private buildProviderPlan(
+    request: LLMRequest,
+    decision = resolveRequestUseCase(rankingRequest(request), this.config)
+  ): ProviderSelectionPlan {
     assertInputTokenCount(request.inputTokenCount);
     const chain: string[] = [];
     const providerModels = new Map<string, string>();
     const selectionHealth = this.getSelectionHealth();
     const ranking = rankingRequest(request);
-    const decision = resolveRequestUseCase(ranking, this.config);
     const { useCase } = decision;
     const rankedModels = rankModels(useCase, Array.from(this.providers.keys()), {
       request: ranking,

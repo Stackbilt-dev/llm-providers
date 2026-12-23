@@ -14,7 +14,7 @@ import type {
 } from './types.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements } from './utils/routing-input.js';
 import { copyProviderContent } from './utils/provider-content.js';
-import { snapshotCache } from './utils/request-scope.js';
+import { copyKnownFields, snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -175,7 +175,7 @@ export function normalizeLLMRequest(request: LLMRequest | CanonicalLLMRequest): 
 
 /** Explicit legacy boundary; nested metadata is always caller custom metadata. */
 export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest {
-  const legacyMetadata = copyRecord(request.metadata);
+  const legacyMetadata = copyCustomMetadata(request.metadata);
   const systemMessages = request.messages.filter(message => message.role === 'system');
   const output = normalizeOutputFormat(request.response_format);
   const media = request.images?.map(imageToMediaPart);
@@ -197,7 +197,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
     },
     tools: request.tools?.map(copyTool),
     toolMode: normalizeToolMode(request.toolChoice),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
+    builtInTools: request.builtInTools?.map(copyBuiltInTool),
     output,
     media,
     workload,
@@ -220,7 +220,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
 
 export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest {
   const metadata = request.metadata;
-  const customMetadata = copyRecord(metadata?.custom) ?? {};
+  const customMetadata = copyCustomMetadata(metadata?.custom) ?? {};
   if (request.workload && customMetadata.useCase === undefined) {
     customMetadata.useCase = request.workload;
   }
@@ -234,7 +234,7 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     maxTokens: request.sampling?.maxTokens,
     seed: request.sampling?.seed,
     tools: request.tools?.map(copyTool),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
+    builtInTools: request.builtInTools?.map(copyBuiltInTool),
     toolChoice: canonicalToolModeToLegacy(request.toolMode),
     response_format: canonicalOutputToLegacy(request.output),
     images: request.media?.map(mediaPartToImage),
@@ -314,38 +314,40 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
   );
 }
 
+const CANONICAL_FIELDS = [
+  'messages', 'system', 'model', 'stream', 'sampling', 'inputTokenCount', 'routing', 'tools', 'toolMode',
+  'builtInTools', 'output', 'media', 'workload', 'requirements', 'providerOptions', 'metadata',
+] as const satisfies ReadonlyArray<keyof CanonicalLLMRequest>;
+
 /** Explicit canonical boundary, including messages + metadata-only requests. */
 export function normalizeCanonicalRequest(request: CanonicalLLMRequest): CanonicalLLMRequest {
-  const { metadata, routing, requirements, ...fields } = request;
+  const { metadata, routing, requirements, ...fields } = copyKnownFields(request, CANONICAL_FIELDS);
   return {
     ...fields,
     ...(routing ? { routing: copyRouting(routing) } : {}),
-    messages: request.messages.map(copyMessage),
-    sampling: request.sampling ? { ...request.sampling } : undefined,
-    tools: request.tools?.map(copyTool),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
-    output: request.output ? { ...request.output } : { kind: 'text' },
-    media: request.media?.map(part => ({ ...part })),
+    messages: fields.messages.map(copyMessage),
+    sampling: fields.sampling ? copyKnownFields(fields.sampling, ['temperature', 'maxTokens', 'seed']) : undefined,
+    tools: fields.tools?.map(copyTool),
+    ...(fields.toolMode && typeof fields.toolMode === 'object' ? { toolMode: copyKnownFields(fields.toolMode, ['toolName']) } : {}),
+    builtInTools: fields.builtInTools?.map(copyBuiltInTool),
+    output: fields.output ? copyKnownFields(fields.output, ['kind', 'schemaName', 'schema', 'strict']) : { kind: 'text' },
+    media: fields.media?.map(part => copyKnownFields(part, ['type', 'data', 'url', 'mimeType'])),
     requirements: requirements ? {
       ...copyRoutingRequirements(requirements),
       longContext: requirements.longContext,
       builtInTools: requirements.builtInTools,
     } : undefined,
-    providerOptions: copyProviderOptions(request.providerOptions),
+    providerOptions: copyProviderOptions(fields.providerOptions),
     metadata: metadata ? copyMetadata(metadata) : undefined,
   };
 }
 
-// Destructuring reads each field once, including hidden and inherited ones.
 function copyMetadata(metadata: NonNullable<CanonicalLLMRequest['metadata']>): NonNullable<CanonicalLLMRequest['metadata']> {
-  const { requestId, tenantId, gateway, cache, custom, ...rest } = metadata;
+  const copy = copyKnownFields(metadata, ['requestId', 'tenantId', 'gateway', 'cache', 'custom']);
   return {
-    ...rest,
-    ...('requestId' in metadata ? { requestId } : {}),
-    ...('tenantId' in metadata ? { tenantId } : {}),
-    ...('gateway' in metadata ? { gateway } : {}),
-    ...('cache' in metadata ? { cache: snapshotCache(cache) } : {}),
-    custom: copyRecord(custom),
+    ...copy,
+    ...('cache' in copy ? { cache: snapshotCache(copy.cache) } : {}),
+    custom: copyCustomMetadata(copy.custom),
   };
 }
 
@@ -462,6 +464,7 @@ function copyTool(tool: Tool): Tool {
     function: {
       name: tool.function.name,
       description: tool.function.description,
+      // Hidden entries in a schema are library markers. Direct requests leave them out too.
       parameters: {
         type: tool.function.parameters.type,
         properties: { ...tool.function.parameters.properties },
@@ -477,12 +480,16 @@ function copyToolCall(toolCall: ToolCall): ToolCall {
   return {
     id: toolCall.id,
     type: toolCall.type,
-    function: { ...toolCall.function },
+    function: copyKnownFields(toolCall.function, ['name', 'arguments']),
   };
 }
 
 function copyToolResult(toolResult: ToolResult): ToolResult {
-  return { ...toolResult };
+  return copyKnownFields(toolResult, ['id', 'output', 'error']);
+}
+
+function copyBuiltInTool(tool: BuiltInTool): BuiltInTool {
+  return copyKnownFields(tool, ['type']);
 }
 
 function imageToMediaPart(image: LLMImageInput): CanonicalMediaPart {
@@ -506,11 +513,25 @@ function copyRecord(value: Record<string, unknown> | undefined): Record<string, 
   return value ? { ...value } : undefined;
 }
 
+// `useCase` is the only custom field this package reads, so keep it from a getter or
+// hidden property too. Copying other hidden values would run unrelated getters, and
+// keeping them hidden would make the request uncacheable.
+function copyCustomMetadata(custom: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const copy = copyRecord(custom);
+  if (custom && copy && !Object.hasOwn(copy, 'useCase')) {
+    const { useCase } = custom;
+    if (useCase !== undefined) copy.useCase = useCase;
+  }
+  return copy;
+}
+
 function copyProviderOptions(options: CanonicalProviderOptions | undefined): CanonicalProviderOptions | undefined {
   if (!options) return undefined;
   return {
-    cloudflare: options.cloudflare ? { ...options.cloudflare } : undefined,
-    cerebras: options.cerebras ? { ...options.cerebras } : undefined,
+    cloudflare: options.cloudflare
+      ? copyKnownFields(options.cloudflare, ['lora', 'topP', 'frequencyPenalty', 'allowStructuredOutputEmulation'])
+      : undefined,
+    cerebras: options.cerebras ? copyKnownFields(options.cerebras, ['reasoning', 'prediction']) : undefined,
     groq: copyRecord(options.groq),
     nvidia: copyRecord(options.nvidia),
     openai: copyRecord(options.openai),
