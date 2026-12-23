@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LLMProviderFactory } from '../factory';
 import { AnthropicProvider } from '../providers/anthropic';
 import { CloudflareProvider } from '../providers/cloudflare';
+import { NvidiaProvider } from '../providers/nvidia';
 import { defaultCircuitBreakerManager } from '../utils/circuit-breaker';
 import { defaultExhaustionRegistry } from '../utils/exhaustion';
+import { getProviderDefaultModel, getRecommendedModel } from '../model-catalog';
 import { snapshotCacheableRequest } from '../utils/response-cache';
 import { inputTokenCountSource, markInputTokenCountPartlyEstimated } from '../utils/input-token-count';
 import type { LLMRequest } from '../types';
@@ -154,5 +156,37 @@ describe('edits made during a response cache lookup (#181)', () => {
     const input = { ...build(), inputTokenCount: 5 };
     markInputTokenCountPartlyEstimated(input);
     expect(inputTokenCountSource(snapshotCacheableRequest(input)!)).toBe('mixed');
+  });
+});
+
+describe('default model selection with unmet built-in tools (#181)', () => {
+  const tools: LLMRequest['tools'] = [{ type: 'function', function: { name: 'f', description: 'd', parameters: { type: 'object', properties: {} } } }];
+  const plain: LLMRequest = { messages, tools, builtInTools: [{ type: 'web_search' }] };
+  class Input {
+    get messages() { return messages; }
+    get tools() { return tools; }
+    get builtInTools() { return plain.builtInTools; }
+  }
+  const hidden = () => Object.defineProperties({}, {
+    messages: { value: messages }, tools: { value: tools }, builtInTools: { value: plain.builtInTools },
+  }) as LLMRequest;
+
+  it.each([['class getter', () => new Input()], ['non-enumerable', hidden]] as const)('picks the plain model for %s fields', async (_shape, build) => {
+    // Without the tools, NVIDIA defaults to a model that rejects them.
+    const expected = getProviderDefaultModel('nvidia', plain);
+    expect(expected).not.toBe(getProviderDefaultModel('nvidia', { messages }));
+    expect(getProviderDefaultModel('nvidia', build())).toBe(expected);
+    expect(getRecommendedModel('BALANCED', ['nvidia'], { request: build() }))
+      .toBe(getRecommendedModel('BALANCED', ['nvidia'], { request: plain }));
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      id: 'x', object: 'chat.completion', created: 1, model: expected,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }), { headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await new NvidiaProvider({ apiKey: 'fake', maxRetries: 0 }).generateResponse(build());
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ model: expected, tools: [{ function: { name: 'f' } }] });
   });
 });
