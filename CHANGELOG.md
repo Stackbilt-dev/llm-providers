@@ -3,6 +3,15 @@
 All notable changes to `@stackbilt/llm-providers` are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Request fields that an object spread can't see (class getters and non-enumerable properties) of an `LLMRequest` are no longer dropped in these places (#181).
+  - Streaming sends them. Before, a `systemPrompt` or `maxTokens` supplied that way was silently left out of streamed requests, both through the factory and from the Cloudflare provider directly. The Cloudflare provider's `generateWithCostOptimization` had the same problem.
+  - Anthropic accepts them. Before, `messages` supplied that way failed validation with "Request must contain at least one message", also when Anthropic was the fallback.
+  - Default model selection sees them. Before, an unpinned request to a provider called directly, or `getProviderDefaultModel`, could pick a different model when no model there met the request's built-in tools or `routingRequirements`. On NVIDIA that could fail a request with tools.
+- With a response cache configured, a cacheable request is copied when the call starts, and the copy is both hashed and sent (#181). Before, editing `messages`, `tools` or other nested fields while the lookup was pending could send the edited request but store its answer under the original request's key. Cache keys are unchanged.
+
 ## [1.29.0] — 2026-12-22
 
 Upgrade notes (details below):

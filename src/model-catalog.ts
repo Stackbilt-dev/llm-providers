@@ -3,6 +3,7 @@ import { explicitRequirements } from './utils/routing-input.js';
 import type { CircuitBreakerState, LLMRequest, ModelCapabilities } from './types.js';
 import { NoRouteError } from './errors.js';
 import { isValidInputTokenCount } from './utils/input-token-count.js';
+import { copyWithFields } from './utils/request-scope.js';
 import { cloudflareOutputLimits } from './providers/cloudflare-output-limits.js';
 import { cloudflareReasoningEffortCapability } from './providers/cloudflare-reasoning.js';
 import { cloudflareStructuredOutputFormat } from './providers/cloudflare-structured-output.js';
@@ -1289,7 +1290,7 @@ export function getRecommendedModel(
   let ranked = rankModels(useCase, availableProviders, context);
   if (ranked.length === 0 && (context.request?.builtInTools?.length || context.request?.routingRequirements)) {
     // Always name a model when one exists, as before these fields were ranked.
-    const { builtInTools, routingRequirements, ...plain } = context.request;
+    const plain = copyWithFields(context.request, { builtInTools: undefined, routingRequirements: undefined });
     ranked = rankModels(useCase, availableProviders, { ...context, request: plain });
   }
 
@@ -1363,7 +1364,7 @@ export function getProviderDefaultModel(
   if (ranked.length > 0) return ranked[0].model;
   // No model here meets the built-in tools or explicit requirements. Name the plain
   // default, as before they were ranked, so the adapter can ignore or reject them.
-  const { builtInTools, routingRequirements, ...plain } = request;
+  const plain = copyWithFields(request, { builtInTools: undefined, routingRequirements: undefined });
   return getRecommendedModel(inferUseCaseFromRequest(plain), [provider], { ...context, request: plain });
 }
 

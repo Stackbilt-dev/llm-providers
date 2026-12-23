@@ -54,7 +54,7 @@ import { NvidiaProvider } from './providers/nvidia.js';
 import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
-import { deriveResponseCacheKey, isCachedResponse } from './utils/response-cache.js';
+import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
@@ -635,8 +635,9 @@ export class LLMProviderFactory {
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
     request = withResolvedModel(request);
-    const responseCacheKey = this.config.responseCache ? await deriveResponseCacheKey(
-      request, this.config.responseCacheNamespace ?? '', {
+    const snapshot = this.config.responseCache ? snapshotCacheableRequest(request) : undefined;
+    const responseCacheKey = snapshot ? await deriveResponseCacheKey(
+      snapshot, this.config.responseCacheNamespace ?? '', {
         providers: Object.entries({
           openai: this.config.openai, anthropic: this.config.anthropic,
           cloudflare: this.config.cloudflare, cerebras: this.config.cerebras,
@@ -654,7 +655,7 @@ export class LLMProviderFactory {
         routingClassifierVersion: 2,
         // The hint reaches dispatch only through this. Its source and score would
         // otherwise split identical requests across entries.
-        routingUseCase: resolveRequestUseCase(rankingRequest(request), this.config).useCase,
+        routingUseCase: resolveRequestUseCase(rankingRequest(snapshot), this.config).useCase,
         defaultVisionModel: this.config.defaultVisionModel,
         fallbackRules: this.fallbackRules,
         // Undefined when off, so keys for the default config are unchanged.
@@ -663,6 +664,8 @@ export class LLMProviderFactory {
         contextWindowPinCheck: this.config.contextWindowPinCheck === true ? true : undefined,
       }
     ) : undefined;
+    // Dispatch exactly what was hashed, whatever the caller has edited since.
+    if (snapshot && responseCacheKey !== undefined) request = snapshot;
 
     if (this.config.responseCache && responseCacheKey === undefined) {
       // Explicit bypass strategies and non-hashable identities (e.g. a Date in
@@ -1150,10 +1153,7 @@ export class LLMProviderFactory {
           });
         }
 
-        const providerRequest = {
-          ...this.requestForProvider(request, providerName, providerModels),
-          stream: true
-        };
+        const providerRequest = this.requestForProvider(request, providerName, providerModels, { stream: true });
         const model = providerRequest.model || provider.models[0] || 'unknown';
         const estimatedCost = await this.checkQuota(providerName, provider, providerRequest, model);
 
@@ -2572,11 +2572,12 @@ export class LLMProviderFactory {
   private requestForProvider(
     request: LLMRequest,
     providerName: string,
-    providerModels: Map<string, string>
+    providerModels: Map<string, string>,
+    changes: Partial<LLMRequest> = {}
   ): LLMRequest {
     const model = providerModels.get(providerName);
     // Quota admission, dispatch and adapter retries must all see the same values.
-    return materializeAccessors(copyRequest(request, model ? { model } : {}));
+    return materializeAccessors(copyRequest(request, model ? { ...changes, model } : changes));
   }
 
   private applyFallbackDecision(

@@ -1,3 +1,4 @@
+import { carryInputTokenCountMark } from './input-token-count.js';
 import { isValidProviderContent } from './provider-content.js';
 import type { LLMRequest, LLMResponse } from '../types.js';
 
@@ -41,6 +42,40 @@ function stableJson(value: unknown, path: string | null = '', ancestors = new Se
       .map(key => JSON.stringify(key) + ':' + stableJson(record[key], child(key), ancestors)).join(',') + '}';
   } finally {
     ancestors.delete(value);
+  }
+}
+
+// Copy plain data, reading each field once. Hidden schema markers are left out,
+// as in the provider's JSON. Throws where `stableJson` would find opaque fields.
+function clonePlain(value: unknown, path: string | null, ancestors = new Set<object>()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (path !== null && SCHEMA_PATH.test(path)) path = null;
+  if (ancestors.has(value) || hasOpaqueFields(value, path === null)) throw new Error('Non-JSON cache identity');
+  const child = (key: string | number) => path === null ? null : `${path}.${key}`;
+  ancestors.add(value);
+  try {
+    return Array.isArray(value)
+      ? Array.from(value, (item, index) => clonePlain(item, child(index), ancestors))
+      // fromEntries defines keys, so an own `__proto__` key stays data.
+      : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clonePlain(item, child(key), ancestors)]));
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
+ * A deep copy of a cacheable request. Hash it and dispatch it, so an edit the caller
+ * makes while the lookup is pending can't store an answer under another request's key.
+ * Undefined when the request opts out of the cache or can't be cached.
+ */
+export function snapshotCacheableRequest(request: LLMRequest): LLMRequest | undefined {
+  if (request.cache?.strategy === 'off' || request.cache?.strategy === 'provider-prefix') return undefined;
+  try {
+    const snapshot = clonePlain(request, '.request') as LLMRequest;
+    carryInputTokenCountMark(request, snapshot);
+    return snapshot;
+  } catch {
+    return undefined;
   }
 }
 
