@@ -55,7 +55,7 @@ import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
-import { copyWithFields, materializeAccessors, snapshotCache } from './utils/request-scope.js';
+import { copyWithFields, materializeAccessors, snapshotCache, snapshotMessages, snapshotRequest } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -635,7 +635,10 @@ export class LLMProviderFactory {
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
     request = withResolvedModel(request);
+    // Copy before the first await. Cacheability is judged on the original, where
+    // getters and hidden fields are still visible.
     const snapshot = this.config.responseCache ? snapshotCacheableRequest(request) : undefined;
+    request = snapshot ?? snapshotRequest(request);
     const responseCacheKey = snapshot ? await deriveResponseCacheKey(
       snapshot, this.config.responseCacheNamespace ?? '', {
         providers: Object.entries({
@@ -664,8 +667,6 @@ export class LLMProviderFactory {
         contextWindowPinCheck: this.config.contextWindowPinCheck === true ? true : undefined,
       }
     ) : undefined;
-    // Dispatch exactly what was hashed, whatever the caller has edited since.
-    if (snapshot && responseCacheKey !== undefined) request = snapshot;
 
     if (this.config.responseCache && responseCacheKey === undefined) {
       // Explicit bypass strategies and non-hashable identities (e.g. a Date in
@@ -1115,7 +1116,7 @@ export class LLMProviderFactory {
   }
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
-    request = withResolvedModel(request);
+    request = snapshotRequest(withResolvedModel(request));
     const planRequest = copyRequest(request, { stream: true });
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
@@ -1234,7 +1235,7 @@ export class LLMProviderFactory {
     const scope = { tenantId: request.tenantId, cache: snapshotCache(request.cache) };
     const maxIterations = opts.maxIterations ?? 10;
     let cumulativeCost = 0;
-    let messages = [...request.messages];
+    let messages = snapshotMessages(request.messages);
     const callerMessageCount = messages.length;
 
     let lastResponseCost = 0;

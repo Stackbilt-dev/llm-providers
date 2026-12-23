@@ -14,7 +14,7 @@ import type {
 } from './types.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements } from './utils/routing-input.js';
 import { copyProviderContent } from './utils/provider-content.js';
-import { snapshotCache } from './utils/request-scope.js';
+import { copyKnownFields, snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -197,7 +197,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
     },
     tools: request.tools?.map(copyTool),
     toolMode: normalizeToolMode(request.toolChoice),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
+    builtInTools: request.builtInTools?.map(copyBuiltInTool),
     output,
     media,
     workload,
@@ -234,7 +234,7 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     maxTokens: request.sampling?.maxTokens,
     seed: request.sampling?.seed,
     tools: request.tools?.map(copyTool),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
+    builtInTools: request.builtInTools?.map(copyBuiltInTool),
     toolChoice: canonicalToolModeToLegacy(request.toolMode),
     response_format: canonicalOutputToLegacy(request.output),
     images: request.media?.map(mediaPartToImage),
@@ -314,24 +314,29 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
   );
 }
 
+const CANONICAL_FIELDS = [
+  'messages', 'system', 'model', 'stream', 'sampling', 'inputTokenCount', 'routing', 'tools', 'toolMode',
+  'builtInTools', 'output', 'media', 'workload', 'requirements', 'providerOptions', 'metadata',
+] as const satisfies ReadonlyArray<keyof CanonicalLLMRequest>;
+
 /** Explicit canonical boundary, including messages + metadata-only requests. */
 export function normalizeCanonicalRequest(request: CanonicalLLMRequest): CanonicalLLMRequest {
-  const { metadata, routing, requirements, ...fields } = request;
+  const { metadata, routing, requirements, ...fields } = copyKnownFields(request, CANONICAL_FIELDS);
   return {
     ...fields,
     ...(routing ? { routing: copyRouting(routing) } : {}),
-    messages: request.messages.map(copyMessage),
-    sampling: request.sampling ? { ...request.sampling } : undefined,
-    tools: request.tools?.map(copyTool),
-    builtInTools: request.builtInTools?.map(tool => ({ ...tool })),
-    output: request.output ? { ...request.output } : { kind: 'text' },
-    media: request.media?.map(part => ({ ...part })),
+    messages: fields.messages.map(copyMessage),
+    sampling: fields.sampling ? copyKnownFields(fields.sampling, ['temperature', 'maxTokens', 'seed']) : undefined,
+    tools: fields.tools?.map(copyTool),
+    builtInTools: fields.builtInTools?.map(copyBuiltInTool),
+    output: fields.output ? copyKnownFields(fields.output, ['kind', 'schemaName', 'schema', 'strict']) : { kind: 'text' },
+    media: fields.media?.map(part => copyKnownFields(part, ['type', 'data', 'url', 'mimeType'])),
     requirements: requirements ? {
       ...copyRoutingRequirements(requirements),
       longContext: requirements.longContext,
       builtInTools: requirements.builtInTools,
     } : undefined,
-    providerOptions: copyProviderOptions(request.providerOptions),
+    providerOptions: copyProviderOptions(fields.providerOptions),
     metadata: metadata ? copyMetadata(metadata) : undefined,
   };
 }
@@ -477,12 +482,16 @@ function copyToolCall(toolCall: ToolCall): ToolCall {
   return {
     id: toolCall.id,
     type: toolCall.type,
-    function: { ...toolCall.function },
+    function: copyKnownFields(toolCall.function, ['name', 'arguments']),
   };
 }
 
 function copyToolResult(toolResult: ToolResult): ToolResult {
-  return { ...toolResult };
+  return copyKnownFields(toolResult, ['id', 'output', 'error']);
+}
+
+function copyBuiltInTool(tool: BuiltInTool): BuiltInTool {
+  return copyKnownFields(tool, ['type']);
 }
 
 function imageToMediaPart(image: LLMImageInput): CanonicalMediaPart {
@@ -509,8 +518,10 @@ function copyRecord(value: Record<string, unknown> | undefined): Record<string, 
 function copyProviderOptions(options: CanonicalProviderOptions | undefined): CanonicalProviderOptions | undefined {
   if (!options) return undefined;
   return {
-    cloudflare: options.cloudflare ? { ...options.cloudflare } : undefined,
-    cerebras: options.cerebras ? { ...options.cerebras } : undefined,
+    cloudflare: options.cloudflare
+      ? copyKnownFields(options.cloudflare, ['lora', 'topP', 'frequencyPenalty', 'allowStructuredOutputEmulation'])
+      : undefined,
+    cerebras: options.cerebras ? copyKnownFields(options.cerebras, ['reasoning', 'prediction']) : undefined,
     groq: copyRecord(options.groq),
     nvidia: copyRecord(options.nvidia),
     openai: copyRecord(options.openai),
