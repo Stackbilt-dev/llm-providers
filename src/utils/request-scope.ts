@@ -1,4 +1,4 @@
-import type { CacheHints, LLMMessage, LLMRequest } from '../types.js';
+import type { CacheHints, LLMRequest } from '../types.js';
 import { carryInputTokenCountMark } from './input-token-count.js';
 
 // Copy data fields as writable values, read through the source so a proxy's
@@ -70,6 +70,28 @@ export function copyKnownFields<T extends object>(source: T, keys: ReadonlyArray
   return { ...fields, ...known } as T;
 }
 
+/**
+ * A plain copy of an open record, such as caller metadata. Enumerable own values are
+ * copied as a spread would. Hidden values and class getters stay readable but hidden,
+ * so the copy doesn't put them into JSON or logs.
+ */
+export function copyOpenRecord(source: Record<string, unknown>): Record<string, unknown> {
+  const copy = { ...source };
+  const seen = new Set(Reflect.ownKeys(copy));
+  for (let obj: object | null = source; obj && obj !== Object.prototype; obj = Object.getPrototypeOf(obj)) {
+    for (const key of Reflect.ownKeys(obj)) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      // `__proto__` is an inherited getter on another realm's Object.prototype.
+      if (obj !== source && (key === '__proto__' || !Object.getOwnPropertyDescriptor(obj, key)?.get)) continue;
+      try {
+        Object.defineProperty(copy, key, { value: Reflect.get(source, key), enumerable: false, configurable: true, writable: true });
+      } catch { /* A spread never ran this getter, so its failure must not matter. */ }
+    }
+  }
+  return copy;
+}
+
 type Copy = (value: unknown) => unknown;
 const same: Copy = value => value;
 const list = (copy: Copy): Copy => value => Array.isArray(value) ? Array.from(value, copy) : value;
@@ -79,8 +101,7 @@ const list = (copy: Copy): Copy => value => Array.isArray(value) ? Array.from(va
 // app object that a caller attached to a message is neither walked nor cloned.
 function fields(copiers: Record<string, Copy>): Copy {
   return value => {
-    // Dates, Maps and other built-ins stop working when copied field by field.
-    if (Object.prototype.toString.call(value) !== '[object Object]') return value;
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
     const source = value as Record<string, unknown>;
     const copies: Record<string, unknown> = {};
     for (const [key, copy] of Object.entries(copiers)) {
@@ -118,6 +139,8 @@ function copyJson(value: unknown, seen = new Map<object, unknown>()): unknown {
   return copy;
 }
 const json: Copy = value => copyJson(value);
+// Providers spread this record, so a class instance is sent as its enumerable values.
+const spreadJson: Copy = value => value !== null && typeof value === 'object' ? copyJson({ ...value }) : value;
 
 const copyFunctionName = fields({ type: same, function: fields({ name: same }) });
 const copyMessage = fields({
@@ -135,19 +158,14 @@ const copyRequestFields = fields({
   toolChoice: copyFunctionName,
   response_format: fields({ type: same, json_schema: fields({ name: same, schema: json, strict: same }) }),
   reasoning: fields({ effort: same, strict: same, format: same, clearThinking: same }),
-  gatewayMetadata: fields({ requestId: same, cacheKey: same, cacheTtl: same, skipCache: same, customMetadata: json }),
-  // Never sent: only `useCase` affects the request. The rest is the caller's own data.
-  metadata: fields({ useCase: same }),
+  gatewayMetadata: fields({ requestId: same, cacheKey: same, cacheTtl: same, skipCache: same, customMetadata: spreadJson }),
 });
-
-export function snapshotMessages(messages: LLMMessage[]): LLMMessage[] {
-  return Array.from(messages, message => copyMessage(message) as LLMMessage);
-}
 
 /**
  * Fix everything a request sends, so edits the caller makes after the call starts
  * (during a quota check, a cache lookup or a retry) can't reach a provider or part
- * the content from its Gateway cache key.
+ * the content from its Gateway cache key. `metadata` is never sent. It stays the caller's
+ * own object, since quota hooks may call its methods or write to it.
  */
 export function snapshotRequest(request: LLMRequest): LLMRequest {
   const snapshot = materializeAccessors(copyRequestFields(request) as LLMRequest);

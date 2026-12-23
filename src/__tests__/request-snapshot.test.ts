@@ -66,6 +66,40 @@ describe('canonical requests keep getter and hidden fields (#187)', () => {
     expect(reads).toEqual({ messages: 1, system: 1 });
   });
 
+  it.each([['class getter', viaGetters], ['non-enumerable', viaHidden]] as const)('keeps %s values in open records readable without exposing them', (_shape, wrap) => {
+    const input = {
+      messages: [],
+      toolMode: wrap({ toolName: 'f' }),
+      providerOptions: { groq: wrap({ a: 1 }), nvidia: wrap({ a: 1 }), openai: wrap({ a: 1 }), anthropic: wrap({ a: 1 }) },
+      metadata: { custom: wrap({ useCase: 'BALANCED', trace: 't' }) },
+    } as unknown as CanonicalLLMRequest;
+    const result = normalizeCanonicalRequest(input);
+    expect(result.toolMode).toStrictEqual({ toolName: 'f' });
+    for (const name of ['groq', 'nvidia', 'openai', 'anthropic'] as const) expect(result.providerOptions![name]!.a).toBe(1);
+    expect(result.metadata!.custom!.trace).toBe('t');
+    expect(JSON.stringify(result.metadata!.custom)).toBe('{}');
+    expect(canonicalToLLMRequest(result).metadata!.useCase).toBe('BALANCED');
+    expect(normalizeLLMRequest({ messages: [], metadata: wrap({ useCase: 'balanced' }) } as LLMRequest).workload).toBe('BALANCED');
+  });
+
+  it('ignores a failing getter that a plain copy would not have run', () => {
+    class Custom { a = 1; get broken(): string { throw new Error('unavailable'); } }
+    const custom = normalizeCanonicalRequest({ messages: [], metadata: { custom: new Custom() as unknown as Record<string, unknown> } }).metadata!.custom!;
+    expect(custom).toStrictEqual({ a: 1 });
+  });
+
+  it('does not copy prototype-named keys from metadata, and keeps schema markers hidden', () => {
+    const metadata = JSON.parse('{"__proto__":{"tenantId":"evil"},"constructor":1,"prototype":2,"requestId":"r","extra":3}');
+    const properties = Object.defineProperty({ a: {} }, '~kind', { value: 'Object' });
+    const result = normalizeCanonicalRequest({
+      messages: [], metadata,
+      tools: [{ type: 'function', function: { name: 'f', description: 'd', parameters: { type: 'object', properties } } }],
+    });
+    expect(Reflect.ownKeys(result.metadata!)).toEqual(['requestId', 'extra', 'custom']);
+    expect(result.metadata!.tenantId).toBeUndefined();
+    expect(JSON.stringify(result.tools![0].function.parameters.properties)).toBe('{"a":{}}');
+  });
+
   it('keeps an explicit undefined, omits absent fields, and drops prototype keys', () => {
     const input = Object.assign(JSON.parse('{"__proto__":{"model":"evil"},"constructor":1,"prototype":2,"extra":3}'), {
       messages: [], system: undefined,
@@ -183,17 +217,50 @@ describe('edits after the call starts do not change what is sent (#187)', () => 
     expect(sent[1]).toBe(sent[0]);
   });
 
-  it('keeps the starting messages fixed for a whole tool loop', async () => {
+  it('reads message contents and the Gateway cache key together on each tool-loop turn', async () => {
     const input = base();
     let calls = 0;
     const { factory, sent } = setup(false, init => calls++ ? answer(init) : new Response(JSON.stringify({
       id: 'x', type: 'message', role: 'assistant', model: claude, stop_reason: 'tool_use', stop_sequence: null,
       content: [{ type: 'tool_use', id: 't1', name: 'f', input: {} }], usage: { input_tokens: 1, output_tokens: 1 },
     }), { headers: { 'content-type': 'application/json' } }));
-    await factory.generateResponseWithTools(input, { execute: async () => { edits['rewritten message'](input); return 'ok'; } });
+    await factory.generateResponseWithTools(input, { execute: async () => {
+      input.messages[0].content = 'second content';
+      input.gatewayMetadata!.cacheKey = 'second-key';
+      return 'ok';
+    } });
     expect(sent).toHaveLength(2);
-    expect(sent[1]).toContain('original');
-    expect(sent[1]).not.toContain('late');
+    expect(sent[0]).toContain('"original\\"');
+    expect(sent[0]).toContain('key-original');
+    expect(sent[1]).toContain('second content');
+    expect(sent[1]).toContain('second-key');
+    expect(sent[1]).not.toContain('key-original');
+  });
+
+  it('copies class-instance Gateway metadata and messages with a custom type tag', async () => {
+    class Tags {
+      route = 'original';
+      #hidden = 'secret';
+      toJSON() { return { route: this.#hidden }; }
+    }
+    class Message {
+      role = 'user' as const;
+      content = 'original';
+      get [Symbol.toStringTag]() { return 'Message'; }
+    }
+    const tags = new Tags();
+    const message = new Message();
+    const { factory, sent } = setup(false);
+    const pending = factory.generateResponse({
+      ...base(), messages: [message],
+      gatewayMetadata: { cacheKey: 'key-original', customMetadata: tags as unknown as Record<string, string> },
+    });
+    tags.route = 'late';
+    message.content = 'late';
+    await pending;
+    expect(JSON.parse(JSON.parse(sent[0])[0]['cf-aig-metadata'])).toEqual({ route: 'original' });
+    expect(sent[0]).not.toContain('late');
+    expect(sent[0]).not.toContain('secret');
   });
 
   it('leaves the caller\'s request alone and passes through values it cannot copy', async () => {
@@ -211,4 +278,108 @@ describe('edits after the call starts do not change what is sent (#187)', () => 
     expect(metadata.circular).toBe(circular);
     expect(input.messages).toEqual(base().messages);
   });
+});
+
+describe('quota hooks get the caller\'s own metadata (#187)', () => {
+  class Account {
+    #plan = 'pro';
+    note?: string;
+    plan() { return this.#plan; }
+  }
+  const modes = [false, true].flatMap(cached => [false, true].map(streaming => ({ cached, streaming })));
+
+  it.each(modes)('metadata methods and writes work (response cache: $cached, streaming: $streaming)', async ({ cached, streaming }) => {
+    const { factory, sent, inputs } = setupHooks(cached);
+    for (const metadata of [new Account(), { plan: 'pro' }] as Array<Record<string, unknown>>) {
+      inputs.length = 0;
+      sent.length = 0;
+      const request: LLMRequest = { model: claude, messages: [{ role: 'user', content: 'x' }], metadata };
+      if (streaming) {
+        const reader = (await factory.generateResponseStream(request)).getReader();
+        while (!(await reader.read()).done);
+      } else {
+        await factory.generateResponse(request);
+      }
+      expect(sent).toHaveLength(1);
+      expect(inputs).toHaveLength(2);
+      for (const input of inputs) expect(input).toBe(metadata);
+      expect(metadata.note).toBe('checked');
+    }
+  });
+
+  it('gives a cache hit\'s quota check the caller\'s metadata', async () => {
+    const { factory, sent, inputs } = setupHooks(true);
+    const build = (): LLMRequest => ({ model: claude, messages: [{ role: 'user', content: 'x' }], metadata: { plan: 'pro' } });
+    await factory.generateResponse(build());
+    await new Promise(resolve => setTimeout(resolve, 5));
+    inputs.length = 0;
+    const second = build();
+    await factory.generateResponse(second);
+    expect(sent).toHaveLength(1);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]).toBe(second.metadata);
+  });
+
+  it('settles metadata.useCase before a cache lookup', async () => {
+    const run = async (edit: boolean) => {
+      const models: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        models.push(JSON.parse(init.body as string).model);
+        return reply();
+      }));
+      const metadata: Record<string, unknown> = { useCase: 'COST_EFFECTIVE' };
+      const factory = new LLMProviderFactory({
+        anthropic: { apiKey: 'fake' },
+        responseCache: { get: async () => { if (edit) metadata.useCase = 'HIGH_PERFORMANCE'; return null; }, put: async () => {} },
+      });
+      const changed = factory.getRoutingInfo({ messages: [{ role: 'user', content: 'x' }], metadata: { useCase: 'HIGH_PERFORMANCE' } }).model;
+      await factory.generateResponse({ messages: [{ role: 'user', content: 'x' }], metadata });
+      expect(models[0]).not.toBe(changed);
+      return models[0];
+    };
+    expect(await run(true)).toBe(await run(false));
+  });
+
+  const reply = () => new Response(JSON.stringify({
+    id: 'x', type: 'message', role: 'assistant', model: claude, stop_reason: 'end_turn', stop_sequence: null,
+    content: [{ type: 'text', text: 'hi' }], usage: { input_tokens: 1, output_tokens: 1 },
+  }), { headers: { 'content-type': 'application/json' } });
+
+  function setupHooks(cached: boolean) {
+    const sent: unknown[] = [];
+    const inputs: unknown[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      sent.push(body);
+      if (!body.stream) return reply();
+      const event = (data: object & { type: string }) => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`;
+      return new Response([
+        event({ type: 'message_start', message: { id: 'x', type: 'message', role: 'assistant', model: claude, content: [], usage: { input_tokens: 1, output_tokens: 1 } } }),
+        event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+        event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } }),
+        event({ type: 'content_block_stop', index: 0 }),
+        event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }),
+        event({ type: 'message_stop' }),
+      ].join(''), { headers: { 'content-type': 'text/event-stream' } });
+    }));
+    const entries = new Map<string, string>();
+    const factory = new LLMProviderFactory({
+      anthropic: { apiKey: 'fake', maxRetries: 0 },
+      quotaHook: {
+        check: async ({ metadata }) => {
+          inputs.push(metadata);
+          const { plan } = metadata as { plan: unknown };
+          const name = typeof plan === 'function' ? plan.call(metadata) : plan;
+          metadata!.note = 'checked';
+          return { allowed: name === 'pro' };
+        },
+        record: async ({ metadata }) => { inputs.push(metadata); },
+      },
+      ...(cached ? { responseCache: {
+        get: async (key: string) => entries.get(key) ?? null,
+        put: async (key: string, value: string) => { entries.set(key, value); },
+      } } : {}),
+    });
+    return { factory, sent, inputs };
+  }
 });

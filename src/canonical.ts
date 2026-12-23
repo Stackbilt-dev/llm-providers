@@ -14,7 +14,7 @@ import type {
 } from './types.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements } from './utils/routing-input.js';
 import { copyProviderContent } from './utils/provider-content.js';
-import { copyKnownFields, snapshotCache } from './utils/request-scope.js';
+import { copyKnownFields, copyOpenRecord, snapshotCache } from './utils/request-scope.js';
 import type { ModelRecommendationUseCase, ProviderName } from './model-catalog.js';
 
 export interface CanonicalMessage {
@@ -242,7 +242,7 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
     requestId: metadata?.requestId,
     gatewayMetadata: metadata?.gateway,
     cache: snapshotCache(metadata?.cache),
-    metadata: Object.keys(customMetadata).length > 0 ? customMetadata : undefined,
+    metadata: Reflect.ownKeys(customMetadata).length > 0 ? customMetadata : undefined,
   };
   if (request.inputTokenCount !== undefined) legacy.inputTokenCount = request.inputTokenCount;
 
@@ -328,6 +328,7 @@ export function normalizeCanonicalRequest(request: CanonicalLLMRequest): Canonic
     messages: fields.messages.map(copyMessage),
     sampling: fields.sampling ? copyKnownFields(fields.sampling, ['temperature', 'maxTokens', 'seed']) : undefined,
     tools: fields.tools?.map(copyTool),
+    ...(fields.toolMode && typeof fields.toolMode === 'object' ? { toolMode: copyKnownFields(fields.toolMode, ['toolName']) } : {}),
     builtInTools: fields.builtInTools?.map(copyBuiltInTool),
     output: fields.output ? copyKnownFields(fields.output, ['kind', 'schemaName', 'schema', 'strict']) : { kind: 'text' },
     media: fields.media?.map(part => copyKnownFields(part, ['type', 'data', 'url', 'mimeType'])),
@@ -341,16 +342,12 @@ export function normalizeCanonicalRequest(request: CanonicalLLMRequest): Canonic
   };
 }
 
-// Destructuring reads each field once, including hidden and inherited ones.
 function copyMetadata(metadata: NonNullable<CanonicalLLMRequest['metadata']>): NonNullable<CanonicalLLMRequest['metadata']> {
-  const { requestId, tenantId, gateway, cache, custom, ...rest } = metadata;
+  const copy = copyKnownFields(metadata, ['requestId', 'tenantId', 'gateway', 'cache', 'custom']);
   return {
-    ...rest,
-    ...('requestId' in metadata ? { requestId } : {}),
-    ...('tenantId' in metadata ? { tenantId } : {}),
-    ...('gateway' in metadata ? { gateway } : {}),
-    ...('cache' in metadata ? { cache: snapshotCache(cache) } : {}),
-    custom: copyRecord(custom),
+    ...copy,
+    ...('cache' in copy ? { cache: snapshotCache(copy.cache) } : {}),
+    custom: copyRecord(copy.custom),
   };
 }
 
@@ -467,6 +464,7 @@ function copyTool(tool: Tool): Tool {
     function: {
       name: tool.function.name,
       description: tool.function.description,
+      // Hidden entries in a schema are library markers. Direct requests leave them out too.
       parameters: {
         type: tool.function.parameters.type,
         properties: { ...tool.function.parameters.properties },
@@ -512,7 +510,7 @@ function mediaPartToImage(part: CanonicalMediaPart): LLMImageInput {
 }
 
 function copyRecord(value: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  return value ? { ...value } : undefined;
+  return value ? copyOpenRecord(value) : undefined;
 }
 
 function copyProviderOptions(options: CanonicalProviderOptions | undefined): CanonicalProviderOptions | undefined {
