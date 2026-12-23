@@ -26,6 +26,7 @@ import {
   TimeoutError
 } from '../errors.js';
 import { getProviderDefaultModel } from '../model-catalog.js';
+import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
 import { readChatStreamEvent } from '../utils/provider-stream.js';
@@ -1653,7 +1654,7 @@ export class CloudflareProvider extends BaseProvider {
     this.validateRequest(request);
 
     const model = request.model || this.getRecommendedModel(request);
-    const cloudflareRequest = this.formatRequest({ ...request, stream: true }, model, true);
+    const cloudflareRequest = this.formatRequest(copyWithFields(request, { stream: true }), model, true);
     let finalUsage: TokenUsage | undefined;
     let streamedChars = 0;
     return this.createStream({
@@ -1731,10 +1732,9 @@ export class CloudflareProvider extends BaseProvider {
    */
   async generateWithCostOptimization(request: LLMRequest): Promise<LLMResponse> {
     // Automatically select the most cost-effective model
-    const optimizedRequest = {
-      ...request,
+    const optimizedRequest = copyWithFields(request, {
       model: request.model || this.getRecommendedModel(request)
-    };
+    });
 
     return this.generateResponse(optimizedRequest);
   }

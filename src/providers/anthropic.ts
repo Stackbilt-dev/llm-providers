@@ -25,6 +25,7 @@ import {
   SchemaDriftError
 } from '../errors.js';
 import { getProviderDefaultModel, resolveModelId } from '../model-catalog.js';
+import { copyWithFields } from '../utils/request-scope.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
 import { joinReasoning } from '../utils/reasoning.js';
 import { isValidProviderContent, toolUseIdsMatch } from '../utils/provider-content.js';
@@ -947,7 +948,7 @@ export class AnthropicProvider extends BaseProvider {
 
   /** Accept the invalid model IDs earlier releases published, validating the real one. */
   protected validateRequest(request: LLMRequest): void {
-    super.validateRequest(request.model ? { ...request, model: resolveModelId(request.model) } : request);
+    super.validateRequest(request.model ? copyWithFields(request, { model: resolveModelId(request.model) }) : request);
     const model = resolveModelId(request.model || this.getDefaultModel(request));
     const forced = request.toolChoice === 'required' || typeof request.toolChoice === 'object';
     if (forced && request.tools?.length && NO_FORCED_TOOL_CHOICE_MODELS.has(model)) {
