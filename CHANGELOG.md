@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+## [1.30.0] — 2026-12-24
+
+Upgrade notes (details below):
+- **Some failed Workers AI requests can now go to your other providers, even with `fallbackRules: []`.** This applies when Workers AI is out of capacity, times out on its side, or has used up its daily free allocation. Set `allowFallback: false` on requests that must stay on Workers AI. With only Workers AI configured, nothing is sent elsewhere.
+- **Out-of-capacity errors and Workers AI's own timeouts are retried first** on non-streaming calls, so they can take longer to fail or fall back.
+- **Custom `fallbackRules` can pick a different provider** when the first matching rule names the provider that just failed.
+- **Workers AI errors have new types and codes.** Code that matches the binding's plain `Error`s by name should check the typed errors instead, or read `cause`.
+
 ### Added
 - `LLMRequest.signal`, an `AbortSignal` that cancels a request or puts a deadline on all of it: quota checks, cache lookups, provider calls, retry waits, fallbacks and streams (#136). It also works on canonical requests, `classify` options and `analyzeImage` input. The request fails with the new `RequestAbortedError` (code `REQUEST_ABORTED`), without a retry or fallback and without counting against the provider's circuit breaker or metrics. Requests without a signal behave as before.
   - `RequestAbortedError.cancelled` says whether the call in flight was stopped. It is `false` when a Workers AI call, including an earlier attempt that timed out, may still be running: the signal is passed to `env.AI.run()`, but Cloudflare doesn't document that it stops the run or its billing.
