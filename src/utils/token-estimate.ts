@@ -2,37 +2,59 @@
  * Token estimates from text alone, with no tokenizer or dependency.
  *
  * The weights were set on Wikipedia prose, code, JSON and Markdown, against the
- * published tokenizers of ten open-weight models or model families in the Workers AI
+ * published tokenizers of ten open-weight models from eight families in the Workers AI
  * catalog, and checked on separate text. See the README for the measured error.
  */
 
-/** Average tokens per character outside ASCII and Latin letters, by code-unit range. */
+/**
+ * Average tokens per character outside ASCII and Latin letters, by code-unit range.
+ * Every `end` is a multiple of 16. Ranges marked "not measured" are guesses.
+ */
 const SCRIPT_WEIGHTS: ReadonlyArray<readonly [end: number, weight: number]> = [
-  [0x0370, 0.8], // spacing modifiers and combining marks
+  [0x0370, 0.8], // spacing modifiers and combining marks: not measured
   [0x0400, 0.45], // Greek
   [0x0530, 0.34], // Cyrillic
-  [0x0590, 0.6], // Armenian
+  [0x0590, 1.1], // Armenian
   [0x0600, 0.55], // Hebrew
-  [0x0900, 0.45], // Arabic and neighbours
-  [0x0e00, 0.75], // Indic scripts
-  [0x0f00, 0.55], // Thai and Lao
-  [0x1e00, 1], // other scripts
+  [0x0900, 0.45], // Arabic script (Urdu runs higher than Arabic)
+  [0x0980, 0.75], // Devanagari
+  [0x0a00, 1.05], // Bengali
+  [0x0b80, 1.1], // Gurmukhi, Gujarati, Odia: not measured
+  [0x0c00, 1.15], // Tamil
+  [0x0c80, 1.6], // Telugu
+  [0x0d00, 1.5], // Kannada: not measured
+  [0x0e00, 1.4], // Malayalam; Sinhala not measured
+  [0x0f00, 0.55], // Thai; Lao not measured
+  [0x10a0, 1.7], // Tibetan, Burmese: not measured
+  [0x1100, 1.1], // Georgian
+  [0x1e00, 1.7], // Ethiopic, Khmer and others: not measured
   [0x1f00, 0.4], // Latin Extended Additional (Vietnamese)
-  [0x2000, 1], // Greek Extended
+  [0x2000, 1], // Greek Extended: not measured
   [0x2070, 0.8], // general punctuation
   [0x3000, 1], // symbols
   [0x3400, 0.7], // CJK punctuation and kana
+  [0x4e00, 2], // rare CJK ideographs
   [0xa000, 0.8], // CJK ideographs
-  [0xac00, 1], // other scripts
+  [0xac00, 1.7], // Yi and others: not measured
   [0xd7b0, 0.85], // Hangul
   [0x10000, 1], // surrogates (emoji, rare characters), forms and private use
 ];
+
+/** `SCRIPT_WEIGHTS` as one entry per 16 code units, so a lookup takes the same time for every script. */
+const WEIGHT_BY_BLOCK = new Float64Array(0x1000);
+{
+  let block = 0;
+  for (const [end, weight] of SCRIPT_WEIGHTS) while (block < end >> 4) WEIGHT_BY_BLOCK[block++] = weight;
+}
 
 const LETTERS_PER_TOKEN = 5;
 const CAPITALS_PER_TOKEN = 3;
 const DIGITS_PER_TOKEN = 2;
 const SYMBOLS_PER_TOKEN = 2;
 const ACCENTED_LETTER = 0.25;
+// Long runs only; a normal indent or paragraph break stays one token.
+const BREAKS_PER_TOKEN = 6;
+const SPACES_PER_TOKEN = 32;
 
 const LOWER = 1;
 const UPPER = 2;
@@ -53,15 +75,10 @@ function classify(code: number): number {
   return OTHER;
 }
 
-function scriptWeight(code: number): number {
-  for (const [end, weight] of SCRIPT_WEIGHTS) if (code < end) return weight;
-  return 1;
-}
-
 /**
  * Estimated tokens in a text, unrounded. Reads each character once. Words, numbers,
- * runs of symbols and line breaks count by length with a minimum of one token; a
- * single space is part of the next word; other scripts count per character.
+ * and runs of symbols, line breaks or spaces count by length with a minimum of one
+ * token; a single space is part of the next word; other scripts count per character.
  */
 export function estimateTextTokens(text: string): number {
   let tokens = 0;
@@ -71,7 +88,7 @@ export function estimateTextTokens(text: string): number {
     const code = text.charCodeAt(index++);
     const kind = classify(code);
     if (kind === OTHER) {
-      tokens += scriptWeight(code);
+      tokens += WEIGHT_BY_BLOCK[code >> 4]!;
       continue;
     }
     if (kind === LOWER || kind === UPPER) {
@@ -95,7 +112,8 @@ export function estimateTextTokens(text: string): number {
     const length = index - start;
     if (kind === DIGIT) tokens += Math.max(1, length / DIGITS_PER_TOKEN);
     else if (kind === SYMBOL) tokens += Math.max(1, length / SYMBOLS_PER_TOKEN);
-    else if (kind === BREAK || length > 1) tokens += 1;
+    else if (kind === BREAK) tokens += Math.max(1, length / BREAKS_PER_TOKEN);
+    else if (length > 1) tokens += Math.max(1, length / SPACES_PER_TOKEN);
   }
   return tokens;
 }

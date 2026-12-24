@@ -747,8 +747,8 @@ import { checkModelLimits, estimateTokens } from '@stackbilt/llm-providers';
 
 const { tokens, upperBound } = estimateTokens(notes); // a string, or LLMMessage[]
 
-// Use it in place of the package's own estimate
-const inputTokenCount = estimateTokens(messages).tokens + estimateTokens(systemPrompt).tokens;
+// Use it in place of the package's own estimate. It must be at least 1; messages with only images count as 0.
+const inputTokenCount = Math.max(1, estimateTokens(messages).tokens + estimateTokens(systemPrompt).tokens);
 checkModelLimits('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages, systemPrompt, maxTokens: 2_000, inputTokenCount })?.fits;
 ```
 
@@ -758,11 +758,13 @@ It is one estimate for all models. We compared it with the published tokenizers 
 |---|---|---|---|---|
 | English, code, JSON, Markdown | 0.90 | 0.76–1.07 | 1.26 | 1.85 |
 | German, French, Spanish, Polish, Turkish, Vietnamese | 1.13 | 0.73–1.58 | 1.72 | 2.02 |
-| Cyrillic, Greek, Arabic, Hebrew, Indic, Thai, Chinese, Japanese, Korean | 1.01 | 0.66–1.97 | 2.27 | 5.27 |
+| Russian, Ukrainian, Arabic, Hindi, Marathi, Bengali, Tamil, Telugu, Malayalam, Armenian, Thai, Chinese, Japanese, Korean | 1.01 | 0.41–1.66 | 1.95 | 7.34 |
+| Greek, Hebrew, Urdu | 1.04 | 0.85–2.22 | 2.71 | 3.84 |
 
-- **Leave room:** size to about 75% of a budget for English, and half for other languages, which covers nearly all the text measured. Random strings, such as base64, long digit runs or rare characters, can reach 2.0.
-- **`upperBound`** is the text's size in UTF-8 bytes. None of these tokenizers used more than one token per byte, so use it where going over must not happen. It is usually several times the real count. Closed models weren't measured.
-- **Not counted:** the few tokens per message that a model's chat template adds, images, `systemPrompt` and `tools`.
+- **Leave room:** filling to 75% of a budget covered all the English, code, JSON and Markdown measured, and half covered the languages in the second and third rows. Allow about a third for Greek, Hebrew and Urdu. Text that is mostly numbers, such as logs and CSV, can go over 75%.
+- **Not measured:** other languages, whose weights are guesses, and closed models. Meaningless text can be much further off: up to about 2 times the estimate for base64 or long digit runs, 3 for random letters, and 5 for a few rare characters.
+- **`upperBound`** is the text's size in UTF-8 bytes. It is a cautious ceiling, usually several times the real count, but not a guarantee: Qwen's tokenizer rewrites a few rare characters into longer forms, which took up to two tokens per byte.
+- **Not counted:** the few tokens per message that a model's chat template adds, images, redacted thinking, `systemPrompt` and `tools`.
 - **The package's own checks** (`contextWindowRouting`, `contextWindowPinCheck`, `checkModelLimits`) and cost estimates still use four characters per token unless you pass `inputTokenCount`.
 
 ### Pinned models and `allowFallback`
@@ -1252,7 +1254,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `getRecommendedModel(useCase, providers, context?)` | Pick the best active model for a use case |
 | `getRecommendedModelForWorkload(workload, providers, context?)` | Pick a model using gateway-friendly workload classes like `summary`, `planning`, `code_draft`, `long_context`, `tool_loop` |
 | `getProviderDefaultModelForWorkload(provider, workload, context?)` | Provider-scoped workload default with optional `modelPreferences` overrides |
-| `estimateTokens(text \| messages)` | Estimate tokens without a tokenizer or a call, with an upper bound |
+| `estimateTokens(text \| messages)` | Estimate tokens without a tokenizer or a call, with a cautious upper bound |
 | `checkModelLimits(model, request, options?)` | Compare a request's input plus output limit with a model's context window, without a call |
 | `getRoutingInfo(request, providers?, context?)` | Pre-flight routing snapshot — use case, model, lifecycle, deprecation warning — without dispatching |
 | `runCanaryCheck(provider, golden, liveResponse)` | Compare live response shape against golden fixture |
