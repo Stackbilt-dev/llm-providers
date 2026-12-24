@@ -791,8 +791,10 @@ Use the managed result when the request lifetime must include final accounting:
 const { stream, completion } = await llm.generateManagedResponseStream(request);
 ctx.waitUntil(completion);
 await stream.pipeTo(new WritableStream({ write: text => console.log(text) }));
-const result = await completion; // { outcome, emittedChars, usage, provider, model, fallback? }
+const result = await completion; // { outcome, finishReason?, emittedChars, usage, provider, model, fallback? }
 ```
+
+`finishReason: 'length'` means the output was cut off at the token limit. Workers AI models that report no reason get it from their reported usage, as in `generateResponse()`. It is absent when the provider reported none.
 
 `provider` and `model` name what served the stream, so streamed output can be checked against an allowlist the same way as `generateResponse()` results.
 

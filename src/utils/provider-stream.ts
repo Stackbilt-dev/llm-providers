@@ -1,6 +1,8 @@
 import { LLMErrorFactory, SchemaDriftError, TimeoutError } from '../errors.js';
 import type { TokenUsage } from '../types.js';
-import { attachStreamUsage, createStreamUsageTracker } from './stream-usage.js';
+import {
+  attachStreamFinishReason, attachStreamUsage, createStreamUsageTracker, type StreamFinishReason,
+} from './stream-usage.js';
 
 interface StreamEvent { data: string; event: string }
 
@@ -45,8 +47,10 @@ export class SSEDecoder {
 export interface ProviderStreamOptions {
   provider: string;
   open(signal: AbortSignal): Promise<ReadableStream<unknown> | unknown>;
-  event(value: unknown): { text?: string; done?: boolean };
+  event(value: unknown): { text?: string; done?: boolean; finishReason?: StreamFinishReason };
   usage(): TokenUsage | undefined;
+  /** Works out a reason when a stream that ended normally reported none. */
+  inferFinishReason?(): StreamFinishReason;
   /** Deadline for opening the stream (headers / binding return); cleared once the source is available. */
   timeoutMs?: number;
   /** Opt-in total deadline for the whole stream, including the body. Unset means no body deadline. */
@@ -69,6 +73,12 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   let controller: ReadableStreamDefaultController<string>;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+  let finishReason: StreamFinishReason;
+  const readEvent = (value: unknown) => {
+    const result = options.event(value);
+    if (result.finishReason) finishReason = result.finishReason;
+    return result;
+  };
 
   const cancelReader = (reason?: unknown) => {
     const active = reader;
@@ -84,6 +94,9 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     abort.abort(error);
     if (timer !== undefined) clearTimeout(timer);
     if (bodyTimer !== undefined) clearTimeout(bodyTimer);
+    if (error === undefined && !cancelled) {
+      try { finishReason ??= options.inferFinishReason?.(); } catch { /* A reason is best effort. */ }
+    }
     try { usage.resolve(options.usage()); }
     catch { usage.resolve(undefined); }
     try { options.onFinish?.(cancelled ? 'cancelled' : error === undefined ? 'success' : 'error', error); }
@@ -120,7 +133,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
             reader = (source as ReadableStream<unknown>).getReader();
             if (terminal) cancelReader();
           } else if (!terminal) {
-            const result = options.event(source);
+            const result = readEvent(source);
             if (result.text) controller.enqueue(result.text);
             finish();
           }
@@ -138,7 +151,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
               const body = value && typeof value === 'object' ? value : {};
               throw LLMErrorFactory.fromHttpResponse(options.provider, 500, body);
             }
-            const result = options.event(value);
+            const result = readEvent(value);
             if (result.text) controller.enqueue(result.text);
             if (result.done) finish();
             if (result.text || result.done) return;
@@ -153,7 +166,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
           } else if (chunk.value instanceof Uint8Array) {
             events = decoder.push(chunk.value);
           } else {
-            const result = options.event(chunk.value);
+            const result = readEvent(chunk.value);
             if (result.text) controller.enqueue(result.text);
             if (result.done) finish();
             if (result.text || result.done) return;
@@ -163,7 +176,17 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     },
     cancel(reason) { finish(reason, true); },
   }, { highWaterMark: 0 });
+  attachStreamFinishReason(stream, () => finishReason);
   return attachStreamUsage(stream, usage.promise);
+}
+
+const FINISH_REASONS: readonly unknown[] = ['stop', 'length', 'tool_calls', 'content_filter'];
+
+/** The chunk's `choices[0].finish_reason`, when it is one this package reports. */
+export function readChatFinishReason(value: unknown): StreamFinishReason {
+  const choices = (value as { choices?: unknown } | null | undefined)?.choices;
+  const reason: unknown = Array.isArray(choices) ? choices[0]?.finish_reason : undefined;
+  return FINISH_REASONS.includes(reason) ? reason as StreamFinishReason : undefined;
 }
 
 /** Shared Chat Completions delta contract for OpenAI-compatible transports. */

@@ -29,7 +29,7 @@ import { getProviderDefaultModel } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
-import { readChatStreamEvent } from '../utils/provider-stream.js';
+import { readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
 import { extractThinkBlocks, joinReasoning, lengthCauseFor } from '../utils/reasoning.js';
 import { assertCloudflareDefaultMaxTokens, cloudflareOutputLimits, SMALL_DEFAULT_MAX_TOKENS } from './cloudflare-output-limits.js';
 import { isValidInputTokenCount } from '../utils/input-token-count.js';
@@ -1657,12 +1657,15 @@ export class CloudflareProvider extends BaseProvider {
     const cloudflareRequest = this.formatRequest(copyWithFields(request, { stream: true }), model, true);
     let finalUsage: TokenUsage | undefined;
     let streamedChars = 0;
+    let sawToolCalls = false;
+    let unknownReason = false;
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
       open: () => this.runModel(model, cloudflareRequest, request, { enforceTimeout: false }),
       event: value => {
         let text: string | undefined;
+        let finishReason: LLMResponse['finishReason'];
         if (typeof value === 'string') text = value;
         else if (value && typeof value === 'object' && !Array.isArray(value)) {
           const chunk = value as WorkersAIResult;
@@ -1671,9 +1674,24 @@ export class CloudflareProvider extends BaseProvider {
             || chunk.output_text !== undefined || chunk.output !== undefined
             || chunk.choices?.[0]?.message !== undefined)) text = this.extractText(chunk);
           if (chunk.usage) finalUsage = this.extractUsage(chunk, model, request, streamedChars);
+          const payload = this.unwrapResult(chunk) as {
+            choices?: Array<{ finish_reason?: unknown; delta?: { tool_calls?: unknown[] } }>;
+            tool_calls?: unknown[]; stop_reason?: unknown;
+          };
+          const choice = payload.choices?.[0];
+          finishReason = readChatFinishReason(payload);
+          if (typeof payload.stop_reason === 'string') finishReason ??= this.extractFinishReason(chunk, []);
+          else if (!finishReason && typeof choice?.finish_reason === 'string') unknownReason = true;
+          if (payload.tool_calls?.length || choice?.delta?.tool_calls?.length) sawToolCalls = true;
         }
         if (text) streamedChars += text.length;
-        return { text };
+        return { text, finishReason };
+      },
+      // As in withInferredLength: many models never say that they were cut off.
+      inferFinishReason: () => {
+        const limit = request.maxTokens ?? this.defaultMaxTokens ?? this.getModelCapabilities()[model]?.defaultMaxTokens;
+        return !sawToolCalls && !unknownReason && finalUsage?.tokenProvenance === 'provider_reported'
+          && typeof limit === 'number' && limit > 0 && finalUsage.outputTokens >= limit ? 'length' : undefined;
       },
       usage: () => finalUsage ?? this.extractUsage({}, model, request, streamedChars),
       mapError: error => this.wrapCFError(error),

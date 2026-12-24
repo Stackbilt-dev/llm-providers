@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+### Added
+- `StreamCompletion.finishReason` says why a streamed answer stopped, so one cut off at the token limit (`'length'`) can be told from a complete one (#136). On Workers AI models that report no reason, `'length'` is inferred from the reported usage, as for non-streaming calls. It is absent when the provider reported none.
+
+### Fixed
+- For streams, `onRequestEnd` reports the provider's finish reason (#136). Before, every completed stream was reported as `'stop'`, including cut-off ones. It is still `'stop'` when the provider reported none.
+
 ## [1.29.1] — 2026-12-23
 
 ### Fixed

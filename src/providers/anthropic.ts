@@ -895,7 +895,8 @@ export class AnthropicProvider extends BaseProvider {
 
         if (event['type'] === 'message_delta') {
           readUsage(event['usage']);
-          return {};
+          const stopReason = (event['delta'] as { stop_reason?: unknown } | null | undefined)?.stop_reason;
+          return typeof stopReason === 'string' ? { finishReason: this.mapStopReason(stopReason) } : {};
         }
 
         if (event['type'] !== 'content_block_delta') return {};

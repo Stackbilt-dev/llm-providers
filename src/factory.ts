@@ -53,7 +53,7 @@ import { GroqProvider } from './providers/groq.js';
 import { NvidiaProvider } from './providers/nvidia.js';
 import { CostTracker } from './utils/cost-tracker.js';
 import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
-import { getStreamUsage } from './utils/stream-usage.js';
+import { getStreamFinishReason, getStreamUsage, type StreamFinishReason } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
@@ -1185,6 +1185,7 @@ export class LLMProviderFactory {
           startTime,
           estimatedCost,
           opened.usage,
+          opened.finishReason,
           fallbackReport(providerChain[0], requestedModel, failedAttempts),
           switchFor(selectionPlan.modelSwitches, providerName, providerRequest.model)
         );
@@ -2220,6 +2221,7 @@ export class LLMProviderFactory {
     firstChunk?: string;
     done: boolean;
     usage?: Promise<LLMResponse['usage'] | undefined>;
+    finishReason?: () => StreamFinishReason;
   }> {
     if (!provider.streamResponse) {
       throw new ConfigurationError(provider.name, 'Provider does not support streaming');
@@ -2252,7 +2254,8 @@ export class LLMProviderFactory {
       reader,
       firstChunk: first.value,
       done: first.done,
-      usage
+      usage,
+      finishReason: getStreamFinishReason(stream)
     };
   }
 
@@ -2266,6 +2269,7 @@ export class LLMProviderFactory {
     startTime: number,
     estimatedCost: number,
     streamUsage?: Promise<LLMResponse['usage'] | undefined>,
+    readFinishReason?: () => StreamFinishReason,
     fallback?: FallbackReport,
     contextWindowSwitch?: ContextWindowSwitch
   ): ManagedTextStream {
@@ -2291,13 +2295,14 @@ export class LLMProviderFactory {
           inputTokens: countedInput, outputTokens: 0, totalTokens: countedInput, cost: estimatedCost,
           costProvenance: 'catalog_estimate' as const, tokenProvenance: 'estimated' as const,
         };
+        const finishReason = readFinishReason?.();
         const result: StreamCompletion = {
-          outcome, emittedChars, usage, provider: providerName, model,
+          outcome, ...(finishReason ? { finishReason } : {}), emittedChars, usage, provider: providerName, model,
           ...(fallback ? { fallback } : {}),
           ...(contextWindowSwitch ? { contextWindowSwitch } : {}),
         };
         try {
-          await this.settleStreamUsage(providerName, model, request, startTime, usage, outcome);
+          await this.settleStreamUsage(providerName, model, request, startTime, usage, outcome, finishReason);
           resolveCompletion(result);
         } catch (error) {
           this.logger.warn(`[LLMProviderFactory] Streaming usage settlement failed for ${providerName}:`,
@@ -2354,7 +2359,7 @@ export class LLMProviderFactory {
 
   private async settleStreamUsage(
     provider: string, model: string, request: LLMRequest, startTime: number,
-    usage: TokenUsage, outcome: StreamCompletion['outcome']
+    usage: TokenUsage, outcome: StreamCompletion['outcome'], finishReason: StreamFinishReason = 'stop'
   ): Promise<void> {
     const response: LLMResponse = {
       message: '', usage, model, provider, responseTime: Date.now() - startTime,
@@ -2363,7 +2368,7 @@ export class LLMProviderFactory {
     try {
       this.hooks.onRequestEnd?.({
         provider, model, requestId: request.requestId, tenantId: request.tenantId,
-        durationMs: response.responseTime, usage, outcome, finishReason: outcome === 'success' ? 'stop' : outcome,
+        durationMs: response.responseTime, usage, outcome, finishReason: outcome === 'success' ? finishReason : outcome,
         timestamp: Date.now(),
       });
     } catch { /* Terminal observers cannot replay a request. */ }
