@@ -29,7 +29,7 @@ import { getProviderDefaultModel } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
-import { readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
+import { anthropicFinishReason, readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
 import { extractThinkBlocks, joinReasoning, lengthCauseFor } from '../utils/reasoning.js';
 import { assertCloudflareDefaultMaxTokens, cloudflareOutputLimits, SMALL_DEFAULT_MAX_TOKENS } from './cloudflare-output-limits.js';
 import { isValidInputTokenCount } from '../utils/input-token-count.js';
@@ -1609,10 +1609,8 @@ export class CloudflareProvider extends BaseProvider {
     }
 
     // Anthropic-via-CF format: stop_reason field
-    const stopReason = payload?.stop_reason;
-    if (stopReason === 'end_turn') return 'stop';
-    if (stopReason === 'max_tokens') return 'length';
-    if (stopReason === 'tool_use') return 'tool_calls';
+    const stopReason = anthropicFinishReason(payload?.stop_reason);
+    if (stopReason) return stopReason;
 
     if (toolCalls.length > 0) {
       return 'tool_calls';
@@ -1679,10 +1677,13 @@ export class CloudflareProvider extends BaseProvider {
             tool_calls?: unknown[]; stop_reason?: unknown;
           };
           const choice = payload.choices?.[0];
-          finishReason = readChatFinishReason(payload);
-          if (typeof payload.stop_reason === 'string') finishReason ??= this.extractFinishReason(chunk, []);
-          else if (!finishReason && typeof choice?.finish_reason === 'string') unknownReason = true;
-          if (payload.tool_calls?.length || choice?.delta?.tool_calls?.length) sawToolCalls = true;
+          finishReason = readChatFinishReason(payload) ?? anthropicFinishReason(payload.stop_reason);
+          if (!finishReason && (typeof choice?.finish_reason === 'string' || typeof payload.stop_reason === 'string')) {
+            unknownReason = true;
+          }
+          if (payload.tool_calls?.length || choice?.delta?.tool_calls?.length || this.extractToolCalls(chunk).length) {
+            sawToolCalls = true;
+          }
         }
         if (text) streamedChars += text.length;
         return { text, finishReason };

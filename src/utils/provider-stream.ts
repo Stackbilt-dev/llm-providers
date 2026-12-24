@@ -180,6 +180,24 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   return attachStreamUsage(stream, usage.promise);
 }
 
+/** Anthropic's `stop_reason`, or undefined for one with no equivalent here, such as `pause_turn`. */
+export function anthropicFinishReason(stopReason: unknown): StreamFinishReason {
+  switch (stopReason) {
+    case 'end_turn':
+    case 'stop_sequence':
+      return 'stop';
+    case 'max_tokens':
+    case 'model_context_window_exceeded':
+      return 'length';
+    case 'tool_use':
+      return 'tool_calls';
+    case 'refusal':
+      return 'content_filter';
+    default:
+      return undefined;
+  }
+}
+
 const FINISH_REASONS: readonly unknown[] = ['stop', 'length', 'tool_calls', 'content_filter'];
 
 /** The chunk's `choices[0].finish_reason`, when it is one this package reports. */

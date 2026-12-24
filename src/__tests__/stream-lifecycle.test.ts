@@ -410,7 +410,10 @@ describe('stream finish reason', () => {
     expect(await completion).toMatchObject({ provider, finishReason: 'length' });
   });
 
-  it.each([['end_turn', 'stop'], ['max_tokens', 'length'], ['tool_use', 'tool_calls']])('maps %s from Anthropic', async (native, reason) => {
+  it.each([
+    ['end_turn', 'stop'], ['stop_sequence', 'stop'], ['max_tokens', 'length'], ['model_context_window_exceeded', 'length'],
+    ['tool_use', 'tool_calls'], ['refusal', 'content_filter'], ['pause_turn', undefined],
+  ])('maps %s from Anthropic', async (native, reason) => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(bytes(
       'data:{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}\n\n'
       + `data:{"type":"message_delta","delta":{"stop_reason":"${native}"},"usage":{"output_tokens":3}}\n\n`
@@ -419,6 +422,27 @@ describe('stream finish reason', () => {
     const { stream, completion } = await llm.generateManagedResponseStream({ ...request, model: 'claude-haiku-4-5-20251001' });
     await drain(stream);
     expect((await completion).finishReason).toBe(reason);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      id: 'm', type: 'message', role: 'assistant', model: 'claude-haiku-4-5-20251001', content: [{ type: 'text', text: 'hello' }],
+      stop_reason: native, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 3 },
+    })));
+    const response = await llm.generateResponse({ ...request, model: 'claude-haiku-4-5-20251001' });
+    expect(response.finishReason).toBe(reason ?? 'stop');
+  });
+
+  it.each([
+    ['delta', { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f', arguments: '{}' } }] } }] }],
+    ['message', { choices: [{ message: { content: null, tool_calls: [{ id: 'a', function: { name: 'f', arguments: '{}' } }] } }] }],
+    ['output', { output: [{ type: 'function_call', name: 'f', arguments: '{}' }] }],
+  ])('does not infer length after a tool call in %s shape', async (_shape, chunk) => {
+    const frames = text + `data:${JSON.stringify(chunk)}\n\n` + usage(10) + done;
+    expect(await finish(frames, { maxTokens: 10 })).toEqual({ reported: undefined, hook: 'stop' });
+  });
+
+  it.each([['max_tokens', 'length'], ['pause_turn', undefined]])('reads stop_reason %s from Workers AI', async (native, reason) => {
+    const frames = text + `data:{"response":"","stop_reason":"${native}"}\n\n` + usage(10) + done;
+    expect(await finish(frames, { maxTokens: 10 })).toEqual({ reported: reason, hook: reason ?? 'stop' });
   });
 
   it('is absent when the stream is cancelled before a reason arrives', async () => {
