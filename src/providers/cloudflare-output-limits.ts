@@ -62,6 +62,17 @@ export function cloudflareOutputLimits(model: string): CloudflareOutputLimits | 
   return limits ? { ...limits } : undefined;
 }
 
+// Models that require the raw { image, prompt } binding format rather than chat/image_url.
+// Add any new CF vision models here if they exhibit the same null-content symptom via the binding.
+// (The chat path returns choices[0].message.content === null through the Workers AI binding,
+// silently producing "".)
+export const LLAMA_VISION_RAW_MODELS = new Set([
+  '@cf/meta/llama-3.2-11b-vision-instruct'
+]);
+
+/** `max_tokens` the adapter sends on that image path when neither the request nor the config sets one. */
+export const LLAMA_VISION_RAW_MAX_TOKENS = 512;
+
 /** Defaults at or below this many tokens get a warning when a request sets no `maxTokens`. */
 export const SMALL_DEFAULT_MAX_TOKENS = 1024;
 

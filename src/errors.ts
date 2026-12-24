@@ -4,6 +4,7 @@
  */
 
 import type { LLMError } from './types.js';
+import type { OutputTokensSource } from './utils/context-window.js';
 
 export class LLMProviderError extends Error implements LLMError {
   code: string;
@@ -183,7 +184,8 @@ export class NoRouteError extends ConfigurationError {
 }
 
 /**
- * A pinned model whose catalog context window can't hold the request's input, with
+ * A pinned model whose catalog context window can't hold the request's input (or, with
+ * `contextWindowPinCheck: 'input-and-output'`, its input plus output limit), with
  * `contextWindowPinCheck` on, when nothing else may serve the request: `allowFallback`
  * is false, or no other provider can be called. Thrown before any call. A
  * `NoRouteError` (code `NO_ROUTE`), so existing handling still applies.
@@ -205,8 +207,16 @@ export class ContextWindowExceededError extends NoRouteError {
    */
   inputTokensSource: 'caller' | 'mixed' | 'estimate';
   /**
+   * The output limit counted with the input. Set only with
+   * `contextWindowPinCheck: 'input-and-output'`; 0 when no limit is known.
+   */
+  outputTokens?: number;
+  /** Where `outputTokens` came from. */
+  outputTokensSource?: OutputTokensSource;
+  /**
    * Why nothing else was tried: `'allowFallback-false'`, or `'no-other-provider'` when
-   * no other provider with a planned model that holds the input can be called (none
+   * no other provider with a planned model that holds the input (plus its output limit,
+   * when that is counted) can be called (none
    * configured, the rest removed by `reasoning.strict` or image support, their planned
    * models too small, or every provider that fits unavailable or unable to stream).
    */
@@ -218,6 +228,8 @@ export class ContextWindowExceededError extends NoRouteError {
     contextWindow: number;
     inputTokens: number;
     inputTokensSource: 'caller' | 'mixed' | 'estimate';
+    outputTokens?: number;
+    outputTokensSource?: OutputTokensSource;
     reason: 'allowFallback-false' | 'no-other-provider';
   }) {
     const estimated = details.inputTokensSource === 'estimate'
@@ -226,9 +238,10 @@ export class ContextWindowExceededError extends NoRouteError {
     const why = details.reason === 'allowFallback-false'
       ? 'and allowFallback is false'
       : 'and no other provider can serve the request';
+    const output = details.outputTokens ? ` plus up to ${details.outputTokens} output tokens` : '';
     super(
       `Pinned model '${details.model}' (${details.modelProvider}) has a ${details.contextWindow}-token context window, `
-      + `which can't hold the request's ${details.inputTokens} input tokens${estimated}, ${why}`
+      + `which can't hold the request's ${details.inputTokens} input tokens${estimated}${output}, ${why}`
     );
     this.name = 'ContextWindowExceededError';
     this.modelProvider = details.modelProvider;
@@ -236,6 +249,8 @@ export class ContextWindowExceededError extends NoRouteError {
     this.contextWindow = details.contextWindow;
     this.inputTokens = details.inputTokens;
     this.inputTokensSource = details.inputTokensSource;
+    if (details.outputTokens !== undefined) this.outputTokens = details.outputTokens;
+    if (details.outputTokensSource !== undefined) this.outputTokensSource = details.outputTokensSource;
     this.reason = details.reason;
   }
 }

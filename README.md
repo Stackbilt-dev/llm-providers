@@ -106,7 +106,7 @@ Since 1.28.0, Cloudflare JSON Schema requests use native structured output on su
 
 Use `normalizeCanonicalRequest()` when the input is canonical, especially when it contains only `messages` and `metadata`. Use `normalizeLegacyRequest()` when converting `LLMRequest`. The compatibility helper `normalizeLLMRequest()` detects canonical input from canonical-specific fields; ambiguous shapes default to legacy, so nested identity in a metadata-only canonical request requires the explicit canonical boundary. Legacy system messages are joined in order with blank lines; an explicit `systemPrompt` takes precedence. Canonical conversion remains a compatibility helper: it does not enforce every canonical requirement at execution.
 
-`llm.getRoutingInfo(request)` uses the client's dispatch planner and current provider admission state. It resolves shared model IDs against configured hosts and throws `NoRouteError` when no route is available (`ReasoningEffortUnsupportedError` for a `reasoning.strict` request no Cloudflare provider can serve; with `allowFallback: false`, a pin no configured provider can serve still throws `NoRouteError`; with `contextWindowPinCheck`, a pin too small for the input throws `ContextWindowExceededError`, a `NoRouteError`, when nothing else may serve the request). The exported catalog-level `getRoutingInfo(request, availableProviders)` prefers configured hosts for pinned models and never throws: when no configured provider matches it describes the catalog host, as in 1.21. These are preflight snapshots; health, quota and capacity can change before dispatch. Full hard-requirement enforcement across every fallback remains future work.
+`llm.getRoutingInfo(request)` uses the client's dispatch planner and current provider admission state. It resolves shared model IDs against configured hosts and throws `NoRouteError` when no route is available (`ReasoningEffortUnsupportedError` for a `reasoning.strict` request no Cloudflare provider can serve; with `allowFallback: false`, a pin no configured provider can serve still throws `NoRouteError`; with `contextWindowPinCheck`, a pin too small for the input (or, with `'input-and-output'`, input plus output limit) throws `ContextWindowExceededError`, a `NoRouteError`, when nothing else may serve the request). The exported catalog-level `getRoutingInfo(request, availableProviders)` prefers configured hosts for pinned models and never throws: when no configured provider matches it describes the catalog host, as in 1.21. These are preflight snapshots; health, quota and capacity can change before dispatch. Full hard-requirement enforcement across every fallback remains future work.
 
 ### Image Analysis Observability
 
@@ -662,7 +662,7 @@ response.model;               // 'meta/llama-4-maverick-17b-128e-instruct' (1M)
 response.contextWindowSwitch; // { from: 'deepseek-ai/deepseek-v4-flash', to: 'meta/llama-4-maverick-17b-128e-instruct' }
 ```
 
-- **When it switches:** the provider's planned model can't hold the estimate (or your `inputTokenCount`).
+- **When it switches:** the provider's planned model can't hold the estimate (or your `inputTokenCount`). When `contextWindowPinCheck: 'input-and-output'` rejects a pinned model, the output limit counts too.
 - **Which model:** the provider's highest-ranked catalog model that holds the estimate plus `maxTokens`. It must:
   - be `active`, not a deprecated `compatibility` model;
   - pass the same checks as any planned model (vision, tools, structured output; no retired, thinking-only or explicit-only models);
@@ -701,10 +701,42 @@ try {
 
 - **When the pin doesn't fit and nothing else may serve the request:** the request throws `ContextWindowExceededError` and no call is made. That happens with `allowFallback: false` (`reason: 'allowFallback-false'`), and when no other provider with a planned model that holds the input can be called (`reason: 'no-other-provider'`): only one provider is configured; `reasoning.strict` or an image request removed the rest; the other providers' planned models are too small too (models outside the catalog count as fitting); or every provider that fits was skipped as unavailable (quota-exhausted, circuit open, ledger-limited) or, when streaming, unable to stream. The client `getRoutingInfo` throws it in the same cases. A `quotaHook` that denies the remaining provider still throws `QuotaDeniedError`, and a `fallbackRules` entry that would bring the pinned provider back on a larger model isn't considered here. `model` is the pinned model as sent, after any correction of an outdated model ID. It is a `NoRouteError` (code `NO_ROUTE`), so existing handling still catches it; its message names the model, window and token count but never the prompt.
 - **Otherwise:** the pinned provider is skipped as `CONTEXT_WINDOW` in `fallback.failedAttempts`, and so is every other provider whose planned model can't hold the input, with or without `contextWindowRouting`. The request then goes only to providers that fit; if none of them can be called (quota-exhausted, circuit open, ledger-limited), it throws `ContextWindowExceededError` as above. A provider skipped as too small can still be brought back by one of your own `fallbackRules`, as with `contextWindowRouting`. The trade-off is the same as for `contextWindowRouting`: if the provider that fits fails, for example with a 503 or 429, the request fails with its error instead of falling through to a smaller model that might have held it. One of your own `fallbackRules` that targets the pinned provider brings it back only when it names a different `fallbackModel`; a rule without one, or naming the pinned model (by any ID that resolves to it), is ignored, so the pinned model is never called. The different model is sent as is: it isn't checked, so make sure its window holds the input.
-- **What counts:** the input only, as for `contextWindowRouting`: your `inputTokenCount` when set, else the estimate. Pass `inputTokenCount` if a rejection based on the estimate would be a problem, since the estimate can be off near the edge of the window. `inputTokensSource` is `'mixed'` when your count was combined with the package's estimate of what it added: the assistant turns and tool results of `generateResponseWithTools`, or a system prompt `classify` supplies.
+- **What counts:** with `true`, the input only, as for `contextWindowRouting` (see below to count the output too): your `inputTokenCount` when set, else the estimate. Pass `inputTokenCount` if a rejection based on the estimate would be a problem, since the estimate can be off near the edge of the window. `inputTokensSource` is `'mixed'` when your count was combined with the package's estimate of what it added: the assistant turns and tool results of `generateResponseWithTools`, or a system prompt `classify` supplies.
 - **Tool loops:** each turn is checked. When tool results outgrow the pinned model, that turn throws `ContextWindowExceededError` if nothing else may serve it, after the tools of earlier turns have already run. Otherwise that turn and later ones fall back to another provider and model partway through the loop, which `response.fallback` reports; set `allowFallback: false` to keep a loop on the pinned model.
 - **What isn't checked:** pinned models outside the catalog, and unpinned requests.
 - **Where it applies:** the response and streaming paths, each turn of `generateResponseWithTools`, `classify` and `analyzeImage` (which pins the vision model it uses), and the client `getRoutingInfo`. The option is part of the response cache key when on.
+
+**Counting the output too**
+
+Cloudflare [defines](https://developers.cloudflare.com/workers-ai/platform/glossary/) a Workers AI context window as the sum of input, reasoning and response tokens. Set `contextWindowPinCheck: 'input-and-output'` to count a pinned request's output limit as well:
+
+```typescript
+const llm = new LLMProviders({ cloudflare: { ai: env.AI }, contextWindowPinCheck: 'input-and-output' });
+// 24,000-token window: throws ContextWindowExceededError before any call
+await llm.generateResponse({ model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', messages, inputTokenCount: 20_000, maxTokens: 8_000 });
+```
+
+- **The output limit** is the request's `maxTokens`, else `defaultMaxTokens` from the Cloudflare config (Workers AI only), else the 512 sent for images on Llama 3.2 Vision, else the model's documented default. With none of these, only the input counts. Defaults that other adapters send on their own, such as Anthropic's, aren't counted.
+- **Fallback providers** must hold both too, each with its own limit. With `contextWindowModelSwitch`, one whose planned model can't hold both switches to a larger model of its own that can. Everything else works as described above.
+- **The error** also carries `outputTokens` and `outputTokensSource` (`'request'`, `'configured-default'`, `'adapter-default'`, `'model-default'` or `'none'`).
+- **A misspelt mode** throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`.
+- **It can reject a request that would have worked:** the model may stop well short of `maxTokens`, and Cloudflare doesn't document what happens when the sum is over the window.
+
+**Checking limits yourself**
+
+`checkModelLimits` does the same sum without a client or a call, so you can size a prompt or `maxTokens` first:
+
+```typescript
+import { checkModelLimits } from '@stackbilt/llm-providers';
+
+const check = checkModelLimits('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages, inputTokenCount: 20_000, maxTokens: 8_000 });
+check?.fits;                  // false
+check?.totalTokens;           // 28000
+check?.contextWindow;         // 24000
+check?.availableOutputTokens; // 4000: the largest maxTokens that fits
+```
+
+It returns `undefined` for a model outside the catalog. Pass `{ provider }` for a model that several providers host, and `{ defaultMaxTokens }` if your Cloudflare config sets one. For a canonical request, pass `canonicalToLLMRequest(request)`. Unless you set `inputTokenCount`, the input is an estimate that leaves out tool definitions and images, so leave some room. `availableOutputTokens` is only what the window leaves free: no Workers AI model documents a separate maximum output, and other providers may set a lower one.
 
 ### Pinned models and `allowFallback`
 
@@ -1116,7 +1148,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `CapacityExceededError` | Workers AI is out of capacity for the model. Extends `RateLimitError` (code `RATE_LIMIT`), so it falls back the same way and non-streaming calls retry it |
 | `RequestAbortedError` | The request's `signal` aborted it (code `REQUEST_ABORTED`); never retried, no fallback. Carries `cancelled` and `reason` |
 | `NoRouteError` | No configured route available; a nonretryable configuration error |
-| `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason` |
+| `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input (or input plus output limit) when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason`, plus `outputTokens` and `outputTokensSource` when the output is counted |
 | `ReasoningEffortUnsupportedError` | `reasoning.strict` can't be honoured: the model can't take the effort exactly, or no Cloudflare provider can serve the request. Extends `InvalidRequestError`; never triggers fallback |
 
 ### Utilities
@@ -1193,6 +1225,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `getRecommendedModel(useCase, providers, context?)` | Pick the best active model for a use case |
 | `getRecommendedModelForWorkload(workload, providers, context?)` | Pick a model using gateway-friendly workload classes like `summary`, `planning`, `code_draft`, `long_context`, `tool_loop` |
 | `getProviderDefaultModelForWorkload(provider, workload, context?)` | Provider-scoped workload default with optional `modelPreferences` overrides |
+| `checkModelLimits(model, request, options?)` | Compare a request's input plus output limit with a model's context window, without a call |
 | `getRoutingInfo(request, providers?, context?)` | Pre-flight routing snapshot — use case, model, lifecycle, deprecation warning — without dispatching |
 | `runCanaryCheck(provider, golden, liveResponse)` | Compare live response shape against golden fixture |
 | `extractShape(obj)` | Extract flat path → type map from any object |
