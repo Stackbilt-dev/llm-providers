@@ -1077,6 +1077,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `NvidiaProvider` | NVIDIA NIM inference (streaming, tools on Llama/Nemotron/Mistral) |
 | `BaseProvider` | Abstract base with shared resiliency, metrics, and cost calculation |
 | `QuotaDeniedError` | Terminal local-policy denial; no fallback or provider exhaustion. Extends `QuotaExceededError` (code `QUOTA_EXCEEDED`) for 1.x compatibility; check `instanceof QuotaDeniedError` or `localPolicy` to tell it apart from vendor exhaustion |
+| `CapacityExceededError` | Workers AI is out of capacity for the model. Extends `RateLimitError` (code `RATE_LIMIT`), so it is retried and falls back the same way |
 | `NoRouteError` | No configured route available; a nonretryable configuration error |
 | `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason` |
 | `ReasoningEffortUnsupportedError` | `reasoning.strict` can't be honoured: the model can't take the effort exactly, or no Cloudflare provider can serve the request. Extends `InvalidRequestError`; never triggers fallback |

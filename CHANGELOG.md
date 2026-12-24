@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+### Added
+- `CapacityExceededError`, a `RateLimitError` (code `RATE_LIMIT`) thrown when Workers AI is out of capacity for a model, as opposed to a rate limit of your own (#136).
+
+### Fixed
+- Errors thrown by the Workers AI binding are typed by their documented code (#136). Before, all but "Bad input" reached callers, the retry policy and the circuit breaker as plain `Error`s. The original is kept as `cause`. Other codes, including account restrictions, are unchanged.
+  - Out of capacity (3040) throws `CapacityExceededError` and Workers AI's own timeout (3007) throws `TimeoutError`. Both are now retried before any fallback, like the same errors from other providers. With the default three retries, a capacity error can take about 6 seconds longer to fall back; set `maxRetries` lower to change that.
+  - Daily free allocation used up (3036) throws `QuotaExceededError`, so the factory skips Workers AI for five minutes at a time instead of calling it again on each request. With `allowFallback: false`, requests in that time throw `NoRouteError`.
+  - An invalid or deprecated model (3042, 5007, 5028) throws `ModelNotFoundError`. A request that is incomplete, too large, or has bad data or an unsupported LoRA (3003, 3006, 5004, 5005) throws `InvalidRequestError`.
+  - Requests the binding rejects as invalid, including "Bad input", no longer count against the circuit breaker. Before, a few bad requests could make a healthy Workers AI provider be skipped.
+
 ## [1.29.1] — 2026-12-23
 
 ### Fixed

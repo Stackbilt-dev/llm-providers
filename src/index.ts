@@ -175,6 +175,7 @@ import { ConfigurationError } from './errors.js';
 export {
   LLMProviderError,
   RateLimitError,
+  CapacityExceededError,
   QuotaExceededError,
   QuotaDeniedError,
   AuthenticationError,

@@ -25,6 +25,7 @@ import {
   StructuredOutputUnsupportedError,
   TimeoutError
 } from '../errors.js';
+import { mapWorkersAIError } from './cloudflare-errors.js';
 import { getProviderDefaultModel } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
@@ -300,7 +301,7 @@ export class CloudflareProvider extends BaseProvider {
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
-      throw this.wrapCFError(error);
+      throw error;
     }
   }
 
@@ -828,7 +829,14 @@ export class CloudflareProvider extends BaseProvider {
       run(model: string, input: unknown, options?: CloudflareRunOptions): Promise<unknown>;
     };
 
-    const operation = runOptions ? ai.run(model, input, runOptions) : ai.run(model, input);
+    // Typed here, so the retry policy and the circuit breaker see the typed error too.
+    const operation = (async () => {
+      try {
+        return await (runOptions ? ai.run(model, input, runOptions) : ai.run(model, input));
+      } catch (error) {
+        throw mapWorkersAIError(error, model);
+      }
+    })();
     const timeoutMs = this.config.timeout;
     const maxTimeout = 2_147_483_647;
     if (
@@ -1637,16 +1645,6 @@ export class CloudflareProvider extends BaseProvider {
     return result;
   }
 
-  // CF's Workers AI binding throws AiError with "Bad input: ..." for schema validation
-  // failures. Wrapping these as InvalidRequestError lets callers distinguish bad-input
-  // (non-retryable) from transient failures without parsing raw error messages.
-  private wrapCFError(error: unknown): unknown {
-    if (error instanceof Error && error.message.includes('Bad input')) {
-      return new InvalidRequestError(this.name, error.message);
-    }
-    return error;
-  }
-
   /**
    * Stream response support
    */
@@ -1676,7 +1674,7 @@ export class CloudflareProvider extends BaseProvider {
         return { text };
       },
       usage: () => finalUsage ?? this.extractUsage({}, model, request, streamedChars),
-      mapError: error => this.wrapCFError(error),
+      mapError: error => mapWorkersAIError(error, model),
       onError: error => {
         if (error instanceof SchemaDriftError) this.config.hooks?.onSchemaDrift?.({
           provider: this.name, model: request.model, requestId: request.requestId,
