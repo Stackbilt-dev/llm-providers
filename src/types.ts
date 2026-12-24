@@ -708,6 +708,15 @@ export interface StreamResponse {
 /** Final accounting for a managed text stream, including partial output. */
 export interface StreamCompletion {
   outcome: 'success' | 'error' | 'cancelled';
+  /**
+   * Why the model stopped. 'length' means the output was cut off at a token limit;
+   * with `emittedChars` 0, nothing but reasoning may have been produced. On Workers AI
+   * models that report no reason, 'length' is inferred when the reported output reached
+   * the limit, as for non-streaming calls, so an answer ending at exactly the limit gets
+   * it too. Absent when the provider reported no reason, for example because the stream
+   * was cancelled first, or one with no equivalent here.
+   */
+  finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter';
   emittedChars: number;
   usage: TokenUsage;
   /** Provider that served the stream. */

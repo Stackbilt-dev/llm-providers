@@ -28,6 +28,7 @@ import {
 import { getProviderDefaultModel, resolveModelId } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
+import { anthropicFinishReason } from '../utils/provider-stream.js';
 import { joinReasoning } from '../utils/reasoning.js';
 import { isValidProviderContent, toolUseIdsMatch } from '../utils/provider-content.js';
 
@@ -787,16 +788,7 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   private mapStopReason(stopReason: string): 'stop' | 'length' | 'tool_calls' | 'content_filter' {
-    switch (stopReason) {
-      case 'end_turn':
-        return 'stop';
-      case 'max_tokens':
-        return 'length';
-      case 'tool_use':
-        return 'tool_calls';
-      default:
-        return 'stop';
-    }
+    return anthropicFinishReason(stopReason) ?? 'stop';
   }
 
   /**
@@ -898,7 +890,8 @@ export class AnthropicProvider extends BaseProvider {
 
         if (event['type'] === 'message_delta') {
           readUsage(event['usage']);
-          return {};
+          const stopReason = (event['delta'] as { stop_reason?: unknown } | null | undefined)?.stop_reason;
+          return { finishReason: anthropicFinishReason(stopReason) };
         }
 
         if (event['type'] !== 'content_block_delta') return {};

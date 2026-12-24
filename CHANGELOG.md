@@ -10,6 +10,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
   - `RequestAbortedError.cancelled` says whether the call in flight was stopped. It is `false` when a Workers AI call, including an earlier attempt that timed out, may still be running: the signal is passed to `env.AI.run()`, but Cloudflare doesn't document that it stops the run or its billing.
   - Another provider is tried only after every attempt at the first has failed. Lower `timeout` and `maxRetries` so that they fit inside the deadline, or a provider that hangs is never replaced.
 - `TimeoutError.cancelled`, set when this package enforced the deadline: `true` for HTTP providers, `false` for Workers AI, where the call may still be running.
+- `StreamCompletion.finishReason` says why a streamed answer stopped, so one cut off at the token limit (`'length'`) can be told from a complete one (#136). On Workers AI models that report no reason, `'length'` is inferred when the reported output reached the limit, as for non-streaming calls. The field is absent when the provider reported no reason, or one with no equivalent here.
+
+### Fixed
+- For streams, `onRequestEnd` reports the provider's finish reason (#136). Before, every completed stream was reported as `'stop'`, including cut-off ones. It is still `'stop'` when `StreamCompletion.finishReason` would be absent.
+- Anthropic answers cut off by the context window (`model_context_window_exceeded`) report `finishReason: 'length'`, and refusals (`refusal`) report `'content_filter'`, streaming or not (#136). Before, both were reported as `'stop'`.
 
 ## [1.29.1] — 2026-12-23
 

@@ -16,7 +16,7 @@ import {
 } from '../errors.js';
 import { getProviderDefaultModel } from '../model-catalog.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
-import { readChatStreamEvent } from '../utils/provider-stream.js';
+import { readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
 import { joinReasoning } from '../utils/reasoning.js';
 
 // Minimum envelope `formatResponse` reads. `tool_calls` uses a discriminated
@@ -590,7 +590,7 @@ export class OpenAIProvider extends BaseProvider {
           const usage = this.parseOpenAICompatibleStreamUsage((value as Record<string, unknown>).usage, body.model);
           if (usage) finalUsage = usage;
         }
-        return readChatStreamEvent(this.name, value);
+        return { ...readChatStreamEvent(this.name, value), finishReason: readChatFinishReason(value) };
       },
       usage: () => finalUsage,
       onError: error => {
