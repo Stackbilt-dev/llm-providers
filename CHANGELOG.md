@@ -8,7 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 ### Added
 - `LLMRequest.signal`, an `AbortSignal` that cancels a request or puts a deadline on all of it: quota checks, cache lookups, provider calls, retry waits, fallbacks and streams (#136). It also works on canonical requests, `classify` options and `analyzeImage` input. The request fails with the new `RequestAbortedError` (code `REQUEST_ABORTED`), without a retry or fallback and without counting against the provider's circuit breaker or metrics. Requests without a signal behave as before.
   - `RequestAbortedError.cancelled` says whether the call in flight was stopped. It is `false` when a Workers AI call, including an earlier attempt that timed out, may still be running: the signal is passed to `env.AI.run()`, but Cloudflare doesn't document that it stops the run or its billing.
-  - Keep each provider's `timeout` well below the deadline. If the deadline comes first, a provider that hangs is neither retried nor replaced.
+  - Another provider is tried only after every attempt at the first has failed. Lower `timeout` and `maxRetries` so that they fit inside the deadline, or a provider that hangs is never replaced.
 - `TimeoutError.cancelled`, set when this package enforced the deadline: `true` for HTTP providers, `false` for Workers AI, where the call may still be running.
 
 ## [1.29.1] — 2026-12-23

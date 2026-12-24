@@ -315,6 +315,20 @@ describe('an aborted request and provider state', () => {
       .toMatchObject({ code: 'REQUEST_ABORTED', cancelled: false, provider: 'groq' });
   });
 
+  it('says nothing is running when Workers AI itself reported the timeout', async () => {
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')); },
+    })));
+    const run = async () => { throw new TimeoutError('cloudflare'); };
+    const llm = new LLMProviderFactory({
+      cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0 }, groq: { apiKey: 'k' }, stateScope: 'client',
+    });
+    const controller = new AbortController();
+    const { stream } = await llm.generateManagedResponseStream({ model: CF, messages, signal: controller.signal });
+    controller.abort();
+    expect(await caught(stream.getReader().read())).toMatchObject({ cancelled: true, provider: 'groq' });
+  });
+
   it('reports it for a started fallback stream', async () => {
     vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
       start(controller) { controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')); },
@@ -345,6 +359,19 @@ describe('usage recording that never finishes', () => {
       model: 'claude-haiku-4-5-20251001', messages, signal: AbortSignal.timeout(30),
     }))).toMatchObject({ code: 'REQUEST_ABORTED' });
     expect(hook.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reports an abandoned Workers AI call', async () => {
+    const llm = new LLMProviderFactory({
+      cloudflare: { ai: { run: async () => new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}\n\n'));
+        },
+      }) } as unknown as Ai, streamBodyTimeout: 10 },
+      quotaHook: quotaHook(), stateScope: 'client',
+    });
+    expect(await caught(llm.generateManagedResponseStream({ model: CF, messages, signal: AbortSignal.timeout(80) })))
+      .toMatchObject({ code: 'REQUEST_ABORTED', cancelled: false });
   });
 
   it('closes a finished stream normally when the signal aborts', async () => {

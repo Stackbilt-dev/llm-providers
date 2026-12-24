@@ -1207,7 +1207,8 @@ export class LLMProviderFactory {
           estimatedCost,
           opened.usage,
           fallbackReport(providerChain[0], requestedModel, failedAttempts),
-          switchFor(selectionPlan.modelSwitches, providerName, providerRequest.model)
+          switchFor(selectionPlan.modelSwitches, providerName, providerRequest.model),
+          abandonedCall
         );
       } catch (error) {
         const err = error as Error;
@@ -2278,7 +2279,10 @@ export class LLMProviderFactory {
         })();
         // An aborted request doesn't wait for its usage to be recorded.
         if (error instanceof RequestAbortedError) throw error;
-        await waitUnlessAborted(request.signal, provider.name, () => settled);
+        await waitUnlessAborted(request.signal, provider.name, () => settled).catch((aborted: RequestAbortedError) => {
+          if (error instanceof TimeoutError && error.cancelled === false) aborted.cancelled = false;
+          throw aborted;
+        });
       }
       throw error;
     }
@@ -2301,7 +2305,8 @@ export class LLMProviderFactory {
     estimatedCost: number,
     streamUsage?: Promise<LLMResponse['usage'] | undefined>,
     fallback?: FallbackReport,
-    contextWindowSwitch?: ContextWindowSwitch
+    contextWindowSwitch?: ContextWindowSwitch,
+    abandonedCall = false
   ): ManagedTextStream {
     let emittedChars = 0;
     let firstPending = !firstDone;
@@ -2356,9 +2361,7 @@ export class LLMProviderFactory {
     const onAbort = () => {
       if (terminal) return;
       const { reason } = request.signal!;
-      const mayStillRun = providerName === 'cloudflare'
-        || fallback?.failedAttempts.some(attempt => attempt.provider === 'cloudflare' && attempt.errorCode === 'TIMEOUT');
-      const error = new RequestAbortedError(providerName, { cancelled: !mayStillRun, reason });
+      const error = new RequestAbortedError(providerName, { cancelled: providerName !== 'cloudflare' && !abandonedCall, reason });
       void finish('cancelled');
       void reader.cancel(error).catch(() => {});
       output.error(error);
