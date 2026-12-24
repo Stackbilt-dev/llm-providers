@@ -733,10 +733,15 @@ response.fallback;
 `timeout` in a provider's config covers one attempt. To bound or cancel the whole request, set `signal`:
 
 ```typescript
-import { RequestAbortedError } from '@stackbilt/llm-providers';
+import { LLMProviders, RequestAbortedError } from '@stackbilt/llm-providers';
+
+const llm = new LLMProviders({
+  cloudflare: { ai: env.AI, timeout: 8_000, maxRetries: 0 }, // one attempt
+  groq: { apiKey: env.GROQ_API_KEY },
+});
 
 try {
-  await llm.generateResponse({ messages, signal: AbortSignal.timeout(20_000) });
+  await llm.generateResponse({ messages, signal: AbortSignal.timeout(20_000) }); // everything
 } catch (error) {
   if (error instanceof RequestAbortedError) {
     error.reason;    // the signal's reason, here a TimeoutError DOMException
@@ -745,11 +750,12 @@ try {
 }
 ```
 
+- **Keep `timeout` well below the deadline.** Only an attempt that hits `timeout` (30 seconds by default) is retried, falls back or counts against the circuit breaker. If the deadline comes first, a provider that hangs is never replaced and still looks healthy.
 - **What it covers:** quota checks, response-cache lookups, provider calls, waits between retries, fallbacks, and streams, including one already being read. It works on `generateResponse`, both streaming methods, `generateResponseWithTools`, `classify`, `analyzeImage` and providers called directly. An aborted request is never retried or sent to another provider, and doesn't count against the provider's circuit breaker or metrics.
-- **What stops:** HTTP requests are aborted. On Workers AI the signal is passed to `env.AI.run()`, also when an attempt times out. The binding accepts one, but Cloudflare doesn't document that it stops the run or its billing, so the error says `cancelled: false`. `cancelled` describes the call in flight at the abort, not earlier attempts that timed out.
-- **Accounting:** an aborted non-streaming call records no usage or quota, because the provider reported none. An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`.
+- **What stops:** HTTP requests are aborted. On Workers AI the signal is passed to `env.AI.run()`, also when an attempt times out. The binding accepts one, but Cloudflare doesn't document that it stops the run or its billing, so the error says `cancelled: false`. It also says so when an earlier Workers AI attempt at the same request timed out and may still be running.
+- **Accounting:** an aborted non-streaming call records no usage or quota, because the provider reported none. An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`. The abort doesn't wait for `quotaHook.record`, but `completion` does. If the signal aborts after all the text has arrived, the stream closes normally.
 - **Tool loops:** the signal is checked before each turn and each tool. A tool that is already running isn't interrupted; pass it the signal yourself. `ToolLoopOptions.abortSignal` still works as before: it is checked between steps and throws `ToolLoopAbortedError`.
-- `signal` is never sent to a provider as data and isn't part of the response cache key.
+- `signal` isn't part of the model input or the response cache key.
 
 ## Error Handling
 
@@ -762,6 +768,7 @@ import {
   AuthenticationError,
   CircuitBreakerOpenError,
   TimeoutError,
+  RequestAbortedError,
 } from '@stackbilt/llm-providers';
 
 try {
@@ -773,6 +780,8 @@ try {
     // Provider is temporarily disabled
   } else if (error instanceof AuthenticationError) {
     // Check API key -- will NOT trigger fallback
+  } else if (error instanceof RequestAbortedError) {
+    // Your own `signal` aborted the request -- will NOT trigger fallback
   }
 }
 ```
@@ -1100,6 +1109,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `NvidiaProvider` | NVIDIA NIM inference (streaming, tools on Llama/Nemotron/Mistral) |
 | `BaseProvider` | Abstract base with shared resiliency, metrics, and cost calculation |
 | `QuotaDeniedError` | Terminal local-policy denial; no fallback or provider exhaustion. Extends `QuotaExceededError` (code `QUOTA_EXCEEDED`) for 1.x compatibility; check `instanceof QuotaDeniedError` or `localPolicy` to tell it apart from vendor exhaustion |
+| `RequestAbortedError` | The request's `signal` aborted it (code `REQUEST_ABORTED`); never retried, no fallback. Carries `cancelled` and `reason` |
 | `NoRouteError` | No configured route available; a nonretryable configuration error |
 | `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason` |
 | `ReasoningEffortUnsupportedError` | `reasoning.strict` can't be honoured: the model can't take the effort exactly, or no Cloudflare provider can serve the request. Extends `InvalidRequestError`; never triggers fallback |

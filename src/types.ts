@@ -262,7 +262,7 @@ export interface LLMRequest {
    * and a stream already being read. The call then fails with `RequestAbortedError`,
    * without a retry or fallback. HTTP requests are cancelled. On Workers AI the signal
    * is passed to the binding, but Cloudflare doesn't document that it stops the run,
-   * so the error says `cancelled: false`. Never sent to a provider or used in a
+   * so the error says `cancelled: false`. Not part of the model input or the
    * response cache key. Use `AbortSignal.timeout(ms)` for a deadline over the whole
    * request; `timeout` in the provider config covers a single attempt.
    */

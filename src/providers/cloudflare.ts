@@ -294,7 +294,7 @@ export class CloudflareProvider extends BaseProvider {
         const result = await this.runModel(model, cloudflareRequest, request, { signal });
 
         return this.formatResponse(result as WorkersAIResult, model, request, Date.now() - startTime);
-      }, options, request.signal);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage?.cost || 0);
       this.logRequest(request, response);

@@ -6,6 +6,7 @@ import {
 import { CloudflareProvider } from '../providers/cloudflare.js';
 import { GroqProvider } from '../providers/groq.js';
 import type { LLMRequest } from '../types.js';
+import { ResilienceContext } from '../utils/resilience-context.js';
 
 const CF = '@cf/openai/gpt-oss-120b';
 const messages: LLMRequest['messages'] = [{ role: 'user', content: 'hello' }];
@@ -254,6 +255,108 @@ describe('LLMRequest.signal', () => {
     expect(normalizeCanonicalRequest(canonical).signal).toBe(signal);
     expect(canonicalToLLMRequest(canonical).signal).toBe(signal);
     expect('signal' in normalizeLLMRequest({ messages })).toBe(false);
+  });
+});
+
+describe('every HTTP provider honours the signal', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const providers = [
+    ['openai', 'gpt-4o-mini'], ['anthropic', 'claude-haiku-4-5-20251001'], ['groq', 'openai/gpt-oss-120b'],
+    ['cerebras', 'zai-glm-4.7'], ['nvidia', 'nvidia/llama-3.1-nemotron-70b-instruct'],
+  ];
+
+  it.each(providers.flatMap(([name, model]) => [[name, model, false], [name, model, true]] as const))(
+    '%s %s streaming=%s', async (name, model, streaming) => {
+      let sent: AbortSignal | undefined;
+      vi.stubGlobal('fetch', (_url: string, init: RequestInit) => { sent = init.signal!; return never(); });
+      const provider = new LLMProviderFactory({ [name]: { apiKey: 'k' }, stateScope: 'client' }).getProvider(name)!;
+      const controller = new AbortController();
+      const request = { model, messages, signal: controller.signal };
+      const error = caught(streaming
+        ? provider.streamResponse!(request).then(stream => stream.getReader().read())
+        : provider.generateResponse(request));
+      await tick();
+      controller.abort();
+      expect(await error).toMatchObject({ code: 'REQUEST_ABORTED', cancelled: true, provider: name });
+      expect(sent!.aborted).toBe(true);
+    });
+});
+
+describe('an aborted request and provider state', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([false, true])('leaves the circuit breaker closed (streaming=%s)', async streaming => {
+    const run = vi.fn(never);
+    const resilienceContext = new ResilienceContext();
+    const llm = new LLMProviderFactory({ cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0 }, resilienceContext });
+    for (let i = 0; i < 6; i++) {
+      const request = { model: CF, messages, signal: AbortSignal.timeout(2) };
+      expect(await caught(streaming ? llm.generateManagedResponseStream(request) : llm.generateResponse(request)))
+        .toMatchObject({ code: 'REQUEST_ABORTED' });
+    }
+    expect(run).toHaveBeenCalledTimes(6);
+    expect(resilienceContext.circuitBreakers.getBreaker('cloudflare').getState())
+      .toMatchObject({ state: 'CLOSED', consecutiveFailures: 0 });
+  });
+
+  it('reports an earlier timed-out Workers AI attempt when aborted before a retry', async () => {
+    const llm = cloudflare(never, { timeout: 5, maxRetries: 2, retryDelay: 60_000 });
+    expect(await caught(llm.generateResponse({ model: CF, messages, signal: AbortSignal.timeout(60) })))
+      .toMatchObject({ code: 'REQUEST_ABORTED', cancelled: false });
+  });
+
+  it.each([false, true])('reports it after falling back over HTTP (streaming=%s)', async streaming => {
+    vi.stubGlobal('fetch', never);
+    const llm = new LLMProviderFactory({
+      cloudflare: { ai: { run: never } as unknown as Ai, timeout: 5, maxRetries: 0 }, groq: { apiKey: 'k' }, stateScope: 'client',
+    });
+    const request = { model: CF, messages, signal: AbortSignal.timeout(60) };
+    expect(await caught(streaming ? llm.generateManagedResponseStream(request) : llm.generateResponse(request)))
+      .toMatchObject({ code: 'REQUEST_ABORTED', cancelled: false, provider: 'groq' });
+  });
+
+  it('reports it for a started fallback stream', async () => {
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')); },
+    })));
+    const llm = new LLMProviderFactory({
+      cloudflare: { ai: { run: never } as unknown as Ai, timeout: 5, maxRetries: 0 }, groq: { apiKey: 'k' }, stateScope: 'client',
+    });
+    const controller = new AbortController();
+    const { stream } = await llm.generateManagedResponseStream({ model: CF, messages, signal: controller.signal });
+    controller.abort();
+    expect(await caught(stream.getReader().read())).toMatchObject({ code: 'REQUEST_ABORTED', cancelled: false, provider: 'groq' });
+  });
+});
+
+describe('usage recording that never finishes', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const quotaHook = () => ({ check: async () => ({ allowed: true }), record: vi.fn(never) });
+
+  it("doesn't hold up an abort before output", async () => {
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n'));
+      },
+    })));
+    const hook = quotaHook();
+    const llm = new LLMProviderFactory({ anthropic: { apiKey: 'k' }, quotaHook: hook, stateScope: 'client' });
+    expect(await caught(llm.generateManagedResponseStream({
+      model: 'claude-haiku-4-5-20251001', messages, signal: AbortSignal.timeout(30),
+    }))).toMatchObject({ code: 'REQUEST_ABORTED' });
+    expect(hook.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes a finished stream normally when the signal aborts', async () => {
+    const hook = quotaHook();
+    const llm = new LLMProviderFactory({
+      cloudflare: { ai: { run: async () => sse(false) } as unknown as Ai }, quotaHook: hook, stateScope: 'client',
+    });
+    const { stream } = await llm.generateManagedResponseStream({ model: CF, messages, signal: AbortSignal.timeout(50) });
+    const reader = stream.getReader();
+    expect((await reader.read()).value).toBe('hi');
+    expect((await reader.read()).done).toBe(true);
+    expect(hook.record).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -209,7 +209,7 @@ export class OpenAIProvider extends BaseProvider {
         validateSchema('openai', data, OPENAI_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as OpenAIResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options, request.signal);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);

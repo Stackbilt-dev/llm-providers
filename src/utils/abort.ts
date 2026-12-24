@@ -1,4 +1,4 @@
-import { ConfigurationError, RequestAbortedError } from '../errors.js';
+import { ConfigurationError, RequestAbortedError, TimeoutError } from '../errors.js';
 
 /** The request's `signal`, checked so an unusable value fails before any call. */
 export function requestSignal(request: { signal?: unknown }, provider: string): AbortSignal | undefined {
@@ -11,6 +11,17 @@ export function requestSignal(request: { signal?: unknown }, provider: string): 
     throw new ConfigurationError(provider, 'signal must be an AbortSignal');
   }
   return signal as AbortSignal;
+}
+
+const abandonedCalls = new WeakSet<object>();
+
+/** Remember that an attempt at this request timed out without its call being stopped. */
+export function noteAbandonedCall(request: object, error: unknown): void {
+  if (error instanceof TimeoutError && error.cancelled === false) abandonedCalls.add(request);
+}
+
+export function hasAbandonedCall(request: object): boolean {
+  return abandonedCalls.has(request);
 }
 
 export function throwIfAborted(signal: AbortSignal | undefined, provider: string): void {

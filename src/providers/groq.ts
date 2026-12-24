@@ -243,7 +243,7 @@ export class GroqProvider extends BaseProvider {
         validateSchema('groq', data, GROQ_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as GroqResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options, request.signal);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);

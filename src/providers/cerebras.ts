@@ -192,7 +192,7 @@ export class CerebrasProvider extends BaseProvider {
         validateSchema('cerebras', data, CEREBRAS_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as CerebrasResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options, request.signal);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);

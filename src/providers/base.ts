@@ -25,7 +25,7 @@ import { CostTracker } from '../utils/cost-tracker.js';
 import { createProviderStream, type ProviderStreamOptions } from '../utils/provider-stream.js';
 import { defaultResilienceContext } from '../utils/resilience-context.js';
 import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError, RequestAbortedError, LLMErrorFactory } from '../errors.js';
-import { requestSignal, runAbortable, throwIfAborted } from '../utils/abort.js';
+import { hasAbandonedCall, noteAbandonedCall, requestSignal, runAbortable, throwIfAborted } from '../utils/abort.js';
 import { assertInputTokenCount, isValidInputTokenCount } from '../utils/input-token-count.js';
 
 /** Per-provider path suffix on the Cloudflare AI Gateway base URL. */
@@ -235,13 +235,23 @@ export abstract class BaseProvider implements LLMProvider {
   protected async executeWithResiliency<T>(
     operation: (signal?: AbortSignal) => Promise<T>,
     options?: ProviderExecutionOptions,
-    signal?: AbortSignal
+    request?: LLMRequest
   ): Promise<T> {
+    const signal = request?.signal;
     throwIfAborted(signal, this.name);
+    // `stopped` is about the call in flight; an earlier attempt may still be running.
+    const aborted = (stopped: boolean) => new RequestAbortedError(this.name, {
+      cancelled: stopped && !hasAbandonedCall(request!), reason: signal!.reason,
+    });
     const attempt = signal
-      ? () => runAbortable(signal, operation, () => new RequestAbortedError(this.name, {
-        cancelled: this.abortStopsCall, reason: signal.reason,
-      }))
+      ? async () => {
+        try {
+          return await runAbortable(signal, operation, () => aborted(this.abortStopsCall));
+        } catch (error) {
+          noteAbandonedCall(request!, error);
+          throw error;
+        }
+      }
       : () => operation();
     const execute = () => this.retryManager.execute(attempt, 'provider request', result => {
       try {
@@ -257,7 +267,7 @@ export abstract class BaseProvider implements LLMProvider {
         // Observability callbacks must not affect provider execution.
       }
       }, signal && {
-        signal, error: () => new RequestAbortedError(this.name, { cancelled: true, reason: signal.reason }),
+        signal, error: () => aborted(true),
       });
     return this.config.enableCircuitBreaker === false ? execute() : this.getCircuitBreaker().execute(execute);
   }

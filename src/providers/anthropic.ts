@@ -284,7 +284,7 @@ export class AnthropicProvider extends BaseProvider {
         }
 
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options, request.signal);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);

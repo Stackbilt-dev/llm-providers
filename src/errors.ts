@@ -109,10 +109,11 @@ export class TimeoutError extends LLMProviderError {
  */
 export class RequestAbortedError extends LLMProviderError {
   /**
-   * About the call in flight when the signal aborted: `true` when there was none, or
-   * its HTTP request was aborted; `false` when it was a Workers AI call, which may
-   * still be running and billed. Says nothing about earlier attempts that timed out.
-   * A provider may bill for work done before the abort either way.
+   * `true` when no provider call is left running: none was in flight, or its HTTP
+   * request was aborted. `false` when a Workers AI call may still be running and
+   * billed: the one in flight, or an earlier attempt at the same request that timed
+   * out. In a tool loop it covers the current turn. A provider may bill for work done
+   * before the abort either way.
    */
   cancelled: boolean;
   /** The signal's `reason`. */
