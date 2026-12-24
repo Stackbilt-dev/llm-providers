@@ -1673,15 +1673,16 @@ export class CloudflareProvider extends BaseProvider {
             || chunk.choices?.[0]?.message !== undefined)) text = this.extractText(chunk);
           if (chunk.usage) finalUsage = this.extractUsage(chunk, model, request, streamedChars);
           const payload = this.unwrapResult(chunk) as {
-            choices?: Array<{ finish_reason?: unknown; delta?: { tool_calls?: unknown[] } }>;
-            tool_calls?: unknown[]; stop_reason?: unknown;
+            choices?: Array<{ finish_reason?: unknown; delta?: { tool_calls?: unknown[] }; message?: { tool_calls?: unknown[] } }>;
+            output?: Array<{ type?: string } | null>; tool_calls?: unknown[]; stop_reason?: unknown;
           };
           const choice = payload.choices?.[0];
           finishReason = readChatFinishReason(payload) ?? anthropicFinishReason(payload.stop_reason);
           if (!finishReason && (typeof choice?.finish_reason === 'string' || typeof payload.stop_reason === 'string')) {
             unknownReason = true;
           }
-          if (payload.tool_calls?.length || choice?.delta?.tool_calls?.length || this.extractToolCalls(chunk).length) {
+          if (payload.tool_calls?.length || choice?.delta?.tool_calls?.length || choice?.message?.tool_calls?.length
+            || (Array.isArray(payload.output) && payload.output.some(item => item?.type === 'function_call'))) {
             sawToolCalls = true;
           }
         }
