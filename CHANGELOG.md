@@ -16,6 +16,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
   - Each `generateResponseWithTools` turn is copied when that turn starts, so edits made between turns still apply to the next one, as before.
   - Not copied: class instances, hidden values and objects from another JavaScript realm inside a tool or response schema. Providers called directly, without the factory, still read the caller's request again on a retry.
 - Canonical requests keep fields supplied by class getters or non-enumerable properties, such as `system`, `model` and `sampling` (#187). Before, `normalizeCanonicalRequest` and `normalizeLLMRequest` silently dropped them. Fields the request doesn't have stay absent, and own `__proto__`, `constructor` and `prototype` keys are no longer copied from the request or its typed nested objects, including `metadata`. In `metadata.custom`, only `useCase` is kept this way, because it affects routing. Other getter and hidden values there, and in provider options other than `cloudflare` and `cerebras`, are still left out. Non-enumerable entries in a tool schema's `properties` are still left out, as they are from direct requests.
+- `generateResponseWithTools` checks each turn's tool calls against the tools sent on that turn (#189). Before, it read `request.tools` again after the response arrived. Replacing, clearing or editing `tools` during the call could reject a tool that was offered, or run one that wasn't. Changes made in `onIteration` still apply to the next turn.
 
 ## [1.29.0] — 2026-12-22
 

@@ -728,6 +728,55 @@ describe('LLMProviderFactory', () => {
       });
     });
 
+    describe('checks tool calls against the tools sent on that turn (#189)', () => {
+      const tool = (name: string): NonNullable<LLMRequest['tools']>[number] => ({
+        type: 'function', function: { name, description: 'd', parameters: { type: 'object', properties: {} } },
+      });
+      const calls = (...names: string[]) => ({
+        ...toolCallResponse(),
+        toolCalls: names.map(name => ({ id: `call-${name}`, type: 'function' as const, function: { name, arguments: '{}' } })),
+      });
+      const resultsSentOnTurn = (turn: number) =>
+        (mockOpenAIProvider.generateResponse.mock.calls[turn][0] as LLMRequest).messages.at(-1)?.toolResults;
+
+      it.each<[string, (request: LLMRequest) => void]>([
+        ['replaced', request => { request.tools = [tool('late')]; }],
+        ['cleared', request => { request.tools = undefined; }],
+        ['emptied in place', request => { request.tools!.length = 0; }],
+        ['renamed in place', request => { request.tools![0].function.name = 'late'; }],
+      ])('when tools are %s during the call', async (_name, edit) => {
+        const request: LLMRequest = { ...testRequest, tools: [tool('offered')] };
+        mockOpenAIProvider.generateResponse
+          .mockImplementationOnce(async () => { edit(request); return calls('offered', 'late'); })
+          .mockResolvedValueOnce(finalResponse);
+        const execute = vi.fn().mockResolvedValue('ran');
+
+        await makeLoopFactory().generateResponseWithTools(request, { execute });
+
+        expect(execute.mock.calls.map(([name]) => name)).toEqual(['offered']);
+        expect(resultsSentOnTurn(1)).toEqual([
+          { id: 'call-offered', output: 'ran' },
+          { id: 'call-late', output: '', error: "Model requested unavailable tool 'late'. Available tools: offered" },
+        ]);
+      });
+
+      it('applies tools changed in onIteration to the next turn', async () => {
+        const request: LLMRequest = { ...testRequest, tools: [tool('first')] };
+        mockOpenAIProvider.generateResponse
+          .mockResolvedValueOnce(calls('first'))
+          .mockResolvedValueOnce(calls('first', 'second'))
+          .mockResolvedValueOnce(finalResponse);
+        const execute = vi.fn().mockResolvedValue('ran');
+
+        await makeLoopFactory().generateResponseWithTools(request, { execute }, {
+          onIteration: iteration => { if (iteration === 1) request.tools = [tool('second')]; },
+        });
+
+        expect(execute.mock.calls.map(([name]) => name)).toEqual(['first', 'second']);
+        expect(resultsSentOnTurn(2)?.[0].error).toContain("unavailable tool 'first'");
+      });
+    });
+
     it('invokes onIteration callback with correct state on each iteration', async () => {
       mockOpenAIProvider.generateResponse
         .mockResolvedValueOnce(toolCallResponse())
