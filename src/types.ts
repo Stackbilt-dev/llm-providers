@@ -257,6 +257,16 @@ export interface LLMRequest {
    * cannot serve the request, `NoRouteError` is thrown. Default: fallback allowed.
    */
   allowFallback?: boolean;
+  /**
+   * Aborts the request, including waits for a quota check, a cache lookup or a retry,
+   * and a stream already being read. The call then fails with `RequestAbortedError`,
+   * without a retry or fallback. HTTP requests are cancelled. On Workers AI the signal
+   * is passed to the binding, but Cloudflare doesn't document that it stops the run,
+   * so the error says `cancelled: false`. Not part of the model input or the
+   * response cache key. Use `AbortSignal.timeout(ms)` for a deadline over the whole
+   * request; `timeout` in the provider config covers a single attempt.
+   */
+  signal?: AbortSignal;
 }
 
 /** Values accepted by `LLMRequest.reasoning.effort`. */
@@ -783,6 +793,8 @@ export interface ClassifyOptions<T = unknown> {
   maxTokens?: number;
   confidenceField?: string;
   seed?: number;
+  /** See `LLMRequest.signal`. Replaces the signal of a request passed as input. */
+  signal?: AbortSignal;
 }
 
 export interface ClassifyResult<T = unknown> {
@@ -792,6 +804,8 @@ export interface ClassifyResult<T = unknown> {
 }
 
 export interface AnalyzeImageInput {
+  /** See `LLMRequest.signal`. */
+  signal?: AbortSignal;
   image: LLMImageInput;
   prompt: string;
   model?: string;
