@@ -56,6 +56,7 @@ import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamFinishReason, getStreamUsage, type StreamFinishReason } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
+import { hasAbandonedCall, requestSignal, throwIfAborted, waitUnlessAborted } from './utils/abort.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -92,6 +93,8 @@ import {
   markInputTokenCountPartlyEstimated,
 } from './utils/input-token-count.js';
 import {
+  RequestAbortedError,
+  TimeoutError,
   LLMProviderError,
   ConfigurationError,
   NoRouteError,
@@ -635,12 +638,18 @@ export class LLMProviderFactory {
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
     request = withResolvedModel(request);
+    const signal = requestSignal(request, 'factory');
+    throwIfAborted(signal, 'factory');
     // Copy before the first await. Cacheability is judged on the original, where
-    // getters and hidden fields are still visible.
-    const snapshot = this.config.responseCache ? snapshotCacheableRequest(request) : undefined;
+    // getters and hidden fields are still visible. The signal isn't part of the identity.
+    const snapshot = this.config.responseCache
+      ? snapshotCacheableRequest('signal' in request ? copyRequest(request, { signal: undefined }) : request) : undefined;
     // Quota hooks get the caller's own metadata, never the copy made for hashing.
     request = snapshot
-      ? copyRequest(snapshot, 'metadata' in snapshot ? { metadata: request.metadata } : {})
+      ? copyRequest(snapshot, {
+        ...('metadata' in snapshot ? { metadata: request.metadata } : {}),
+        ...(signal ? { signal } : {}),
+      })
       : snapshotRequest(request);
     // `metadata` stays live, so settle its routing hint before the first await.
     const decision = resolveRequestUseCase(rankingRequest(snapshot ?? request), this.config);
@@ -693,7 +702,8 @@ export class LLMProviderFactory {
       // Parser and adapter errors can quote the cache value, so report only the stage.
       let failure = 'storage error';
       try {
-        const cached = await this.config.responseCache.get(responseCacheKey!);
+        const { responseCache } = this.config;
+        const cached = await waitUnlessAborted(signal, 'factory', () => responseCache.get(responseCacheKey));
         if (cached !== null) {
           failure = 'invalid JSON';
           const parsed: unknown = JSON.parse(cached);
@@ -703,7 +713,8 @@ export class LLMProviderFactory {
           }
           failure = 'quota check error';
           // A cached completion does not authorize access for a denied tenant.
-          await this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0);
+          await waitUnlessAborted(signal, 'factory',
+            () => this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0));
           const cache = mergeCacheObservability(parsed.cache, {
             factory: { status: 'hit', key: responseCacheKey, usageKind: 'historical', currentChargeUsd: 0 }
           });
@@ -721,7 +732,7 @@ export class LLMProviderFactory {
           return response;
         }
       } catch (err) {
-        if (err instanceof QuotaDeniedError) throw err;
+        if (err instanceof QuotaDeniedError || err instanceof RequestAbortedError) throw err;
         this.hooks.onCache?.({
           requestId: request.requestId,
           tenantId: request.tenantId,
@@ -746,6 +757,8 @@ export class LLMProviderFactory {
     const requestedModel = providerChain[0] ? providerModels.get(providerChain[0]) : undefined;
     let lastError: Error | null = null;
     let previousProvider: string | null = null;
+    // A timed-out Workers AI call may still run when a later step is aborted.
+    let abandonedCall = false;
     const failedAttempts: FallbackHop[] = [];
     const skip = (providerName: string, errorCode: string) => {
       failedAttempts.push({ provider: providerName, model: providerModels.get(providerName), errorCode });
@@ -755,6 +768,7 @@ export class LLMProviderFactory {
       const providerName = providerChain[index];
       const attemptsBeforeProvider = imageContext?.totals.attempts ?? 0;
       let providerStartedAt: number | undefined;
+      let sent: LLMRequest | undefined;
 
       try {
         const provider = this.providers.get(providerName);
@@ -802,9 +816,9 @@ export class LLMProviderFactory {
 
         this.logger.debug(`[LLMProviderFactory] Trying provider: ${providerName}`);
 
-        const providerRequest = this.requestForProvider(request, providerName, providerModels);
+        const providerRequest = sent = this.requestForProvider(request, providerName, providerModels);
         const model = providerRequest.model || provider.models[0] || 'unknown';
-        await this.checkQuota(providerName, provider, providerRequest, model);
+        await waitUnlessAborted(signal, 'factory', () => this.checkQuota(providerName, provider, providerRequest, model));
 
         if (!imageContext) {
           this.hooks.onRequestStart?.({
@@ -1021,6 +1035,8 @@ export class LLMProviderFactory {
 
       } catch (error) {
         const err = error as Error;
+        abandonedCall ||= sent !== undefined && hasAbandonedCall(sent);
+        if (err instanceof RequestAbortedError && abandonedCall) err.cancelled = false;
         if (imageContext && providerStartedAt !== undefined && imageContext.totals.attempts === attemptsBeforeProvider) {
           const latencyMs = Date.now() - providerStartedAt;
           const provider = this.providers.get(providerName);
@@ -1122,6 +1138,8 @@ export class LLMProviderFactory {
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
     request = snapshotRequest(withResolvedModel(request));
+    const signal = requestSignal(request, 'factory');
+    throwIfAborted(signal, 'factory');
     const planRequest = copyRequest(request, { stream: true });
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
@@ -1129,6 +1147,8 @@ export class LLMProviderFactory {
     const requestedModel = providerChain[0] ? providerModels.get(providerChain[0]) : undefined;
     let lastError: Error | null = null;
     let previousProvider: string | null = null;
+    // A timed-out Workers AI call may still run when a later step is aborted.
+    let abandonedCall = false;
     const failedAttempts: FallbackHop[] = [];
     const skip = (providerName: string, errorCode: string) => {
       failedAttempts.push({ provider: providerName, model: providerModels.get(providerName), errorCode });
@@ -1161,7 +1181,8 @@ export class LLMProviderFactory {
 
         const providerRequest = this.requestForProvider(request, providerName, providerModels, { stream: true });
         const model = providerRequest.model || provider.models[0] || 'unknown';
-        const estimatedCost = await this.checkQuota(providerName, provider, providerRequest, model);
+        const estimatedCost = await waitUnlessAborted(signal, 'factory',
+          () => this.checkQuota(providerName, provider, providerRequest, model));
 
         this.hooks.onRequestStart?.({
           provider: providerName,
@@ -1187,10 +1208,13 @@ export class LLMProviderFactory {
           opened.usage,
           opened.finishReason,
           fallbackReport(providerChain[0], requestedModel, failedAttempts),
-          switchFor(selectionPlan.modelSwitches, providerName, providerRequest.model)
+          switchFor(selectionPlan.modelSwitches, providerName, providerRequest.model),
+          abandonedCall
         );
       } catch (error) {
         const err = error as Error;
+        if (err instanceof TimeoutError && err.cancelled === false) abandonedCall = true;
+        if (err instanceof RequestAbortedError && abandonedCall) err.cancelled = false;
         lastError = err;
         previousProvider = providerName;
         skip(providerName, (err as { code?: string }).code ?? 'ERROR');
@@ -1315,6 +1339,7 @@ export class LLMProviderFactory {
         if (opts.abortSignal?.aborted) {
           throw new ToolLoopAbortedError('factory');
         }
+        throwIfAborted(iterationRequest.signal, 'factory');
 
         if (allowedToolNames && !allowedToolNames.has(toolCall.function.name)) {
           toolResults.push({
@@ -1412,7 +1437,8 @@ export class LLMProviderFactory {
           maxTokens: options.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt,
-          seed: options.seed
+          seed: options.seed,
+          ...(options.signal ? { signal: options.signal } : {})
         }
       : copyRequest(input, {
           model: options.model ?? input.model,
@@ -1420,7 +1446,8 @@ export class LLMProviderFactory {
           maxTokens: options.maxTokens ?? input.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt: options.systemPrompt ?? input.systemPrompt ?? systemPrompt,
-          seed: options.seed ?? input.seed
+          seed: options.seed ?? input.seed,
+          ...(options.signal ? { signal: options.signal } : {})
         });
     // The caller's count can't include a system prompt classify supplies (it may
     // hold the whole JSON schema), so add an estimate of it. Replacing the
@@ -1478,7 +1505,8 @@ export class LLMProviderFactory {
         response_format: input.response_format,
         tenantId: input.tenantId,
         requestId: input.requestId,
-        metadata: input.metadata
+        metadata: input.metadata,
+        ...(input.signal ? { signal: input.signal } : {})
       }, context);
       context.totals.finalProvider ??= response.provider;
       context.totals.finalModel ??= response.model;
@@ -1948,6 +1976,8 @@ export class LLMProviderFactory {
   private getFallbackDecision(error: Error): FallbackDecision {
     if (error instanceof LLMProviderError && error.code === 'STREAM_SETTLEMENT_FAILED') return { shouldFallback: false };
     if (error instanceof QuotaDeniedError) return { shouldFallback: false };
+    // The caller gave up on the request, not on this provider.
+    if (error instanceof RequestAbortedError) return { shouldFallback: false };
     // A strict reasoning rejection must surface; no other provider can honour it.
     if (error instanceof ReasoningEffortUnsupportedError) return { shouldFallback: false };
     // Don't fallback for authentication errors
@@ -2241,12 +2271,20 @@ export class LLMProviderFactory {
       // and the next provider in the chain records its own usage.
       const reportedUsage = await usage?.catch(() => undefined);
       if (reportedUsage && reportedUsage.tokenProvenance !== 'estimated') {
-        try { await onFailure?.(reportedUsage); }
-        catch (settlementError) {
-          // A ledger outage must not block failover for a request that produced nothing.
-          this.logger.warn(`[LLMProviderFactory] Streaming usage settlement failed for ${provider.name}:`,
-            (settlementError as Error).message);
-        }
+        const settled = (async () => {
+          try { await onFailure?.(reportedUsage); }
+          catch (settlementError) {
+            // A ledger outage must not block failover for a request that produced nothing.
+            this.logger.warn(`[LLMProviderFactory] Streaming usage settlement failed for ${provider.name}:`,
+              (settlementError as Error).message);
+          }
+        })();
+        // An aborted request doesn't wait for its usage to be recorded.
+        if (error instanceof RequestAbortedError) throw error;
+        await waitUnlessAborted(request.signal, provider.name, () => settled).catch((aborted: RequestAbortedError) => {
+          if (error instanceof TimeoutError && error.cancelled === false) aborted.cancelled = false;
+          throw aborted;
+        });
       }
       throw error;
     }
@@ -2271,7 +2309,8 @@ export class LLMProviderFactory {
     streamUsage?: Promise<LLMResponse['usage'] | undefined>,
     readFinishReason?: () => StreamFinishReason,
     fallback?: FallbackReport,
-    contextWindowSwitch?: ContextWindowSwitch
+    contextWindowSwitch?: ContextWindowSwitch,
+    abandonedCall = false
   ): ManagedTextStream {
     let emittedChars = 0;
     let firstPending = !firstDone;
@@ -2287,6 +2326,7 @@ export class LLMProviderFactory {
     // after the fact, matching the non-streaming path's logged quota writes.
     const finish = (outcome: StreamCompletion['outcome']): Promise<StreamCompletion> => {
       if (terminal) return terminal;
+      request.signal?.removeEventListener('abort', onAbort);
       terminal = (async () => {
         // With no provider usage, the cost is the pre-call estimate, so report the
         // caller's input token count (which that estimate priced) when there is one.
@@ -2315,7 +2355,28 @@ export class LLMProviderFactory {
       })();
       return terminal;
     };
+    // The reader waits for usage to be recorded, but no longer than the signal allows.
+    const settle = async (outcome: StreamCompletion['outcome']): Promise<void> => {
+      const settled = finish(outcome);
+      await waitUnlessAborted(request.signal, providerName, () => settled).catch(() => {});
+    };
+    let output!: ReadableStreamDefaultController<string>;
+    // Settle at once, even when nobody is reading: `completion` may be all that
+    // keeps a Worker alive.
+    const onAbort = () => {
+      if (terminal) return;
+      const { reason } = request.signal!;
+      const error = new RequestAbortedError(providerName, { cancelled: providerName !== 'cloudflare' && !abandonedCall, reason });
+      void finish('cancelled');
+      void reader.cancel(error).catch(() => {});
+      output.error(error);
+    };
     const stream = new ReadableStream<string>({
+      start: controller => {
+        output = controller;
+        if (request.signal?.aborted) onAbort();
+        else request.signal?.addEventListener('abort', onAbort, { once: true });
+      },
       pull: async controller => {
         try {
           if (terminal) return;
@@ -2325,7 +2386,7 @@ export class LLMProviderFactory {
           firstPending = false;
           if (terminal) return;
           if (chunk.done) {
-            await finish('success');
+            await settle('success');
             controller.close();
           } else if (chunk.value !== undefined) {
             emittedChars += chunk.value.length;
@@ -2335,7 +2396,7 @@ export class LLMProviderFactory {
           if (terminal) { controller.error(error); return; }
           await reader.cancel(error).catch(() => {});
           try {
-            await finish('error');
+            await settle('error');
           } finally {
             try {
               this.hooks.onRequestError?.({
@@ -2349,7 +2410,7 @@ export class LLMProviderFactory {
         }
       },
       cancel: async reason => {
-        const cancelled = finish('cancelled');
+        const cancelled = settle('cancelled');
         await reader.cancel(reason).catch(() => {});
         await cancelled;
       },

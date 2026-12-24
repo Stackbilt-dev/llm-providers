@@ -7,6 +7,7 @@ import type { RetryConfig } from '../types.js';
 import type { Logger } from './logger.js';
 import { noopLogger } from './logger.js';
 import { LLMErrorFactory, LLMProviderError } from '../errors.js';
+import { runAbortable } from './abort.js';
 
 export interface RetryAttemptResult<T> {
   attempt: number;
@@ -44,7 +45,9 @@ export class RetryManager {
   async execute<T>(
     fn: () => Promise<T>,
     context: string = 'operation',
-    onAttempt?: (result: RetryAttemptResult<T>) => void
+    onAttempt?: (result: RetryAttemptResult<T>) => void,
+    /** Ends a wait between attempts early, with `error()`. */
+    abort?: { signal: AbortSignal; error(): Error }
   ): Promise<T> {
     let lastError: Error;
     let attempt = 0;
@@ -86,7 +89,7 @@ export class RetryManager {
           `[RetryManager] ${context} failed (attempt ${attempt}/${this.config.maxRetries + 1}): ${lastError.message}. Retrying in ${delay}ms...`
         );
 
-        await this.delay(delay);
+        await (abort ? runAbortable(abort.signal, signal => this.delay(delay, signal), abort.error) : this.delay(delay));
       }
     }
 
@@ -139,8 +142,11 @@ export class RetryManager {
   /**
    * Promise-based delay
    */
-  private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+  private delay(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    });
   }
 
   /**

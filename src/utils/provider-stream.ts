@@ -1,4 +1,4 @@
-import { LLMErrorFactory, SchemaDriftError, TimeoutError } from '../errors.js';
+import { LLMErrorFactory, RequestAbortedError, SchemaDriftError, TimeoutError } from '../errors.js';
 import type { TokenUsage } from '../types.js';
 import {
   attachStreamFinishReason, attachStreamUsage, createStreamUsageTracker, type StreamFinishReason,
@@ -55,6 +55,10 @@ export interface ProviderStreamOptions {
   timeoutMs?: number;
   /** Opt-in total deadline for the whole stream, including the body. Unset means no body deadline. */
   bodyTimeoutMs?: number;
+  /** The caller's signal. Aborting it errors the stream with `RequestAbortedError`. */
+  signal?: AbortSignal;
+  /** Whether aborting `open`'s signal is known to stop the provider call. */
+  cancelsCall?: boolean;
   onError?(error: unknown): void;
   onFinish?(outcome: 'success' | 'error' | 'cancelled', error?: unknown): void;
   mapError?(error: unknown): unknown;
@@ -92,6 +96,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     if (terminal) return;
     terminal = true;
     abort.abort(error);
+    options.signal?.removeEventListener('abort', onAbort);
     if (timer !== undefined) clearTimeout(timer);
     if (bodyTimer !== undefined) clearTimeout(bodyTimer);
     if (error === undefined && !cancelled) {
@@ -110,21 +115,27 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     } else controller.close();
   };
 
+  const onAbort = () => finish(new RequestAbortedError(options.provider, {
+    cancelled: opening === undefined || options.cancelsCall === true, reason: options.signal?.reason,
+  }));
+
   const stream = new ReadableStream<string>({
     start(value) {
       controller = value;
     },
     async pull() {
       try {
+        if (!opening && options.signal?.aborted) { onAbort(); return; }
         if (!opening) opening = (async () => {
+          options.signal?.addEventListener('abort', onAbort, { once: true });
           // Deadlines start when the request is actually sent (first demand), not at construction.
           if (options.timeoutMs && options.timeoutMs > 0) {
             timer = setTimeout(() => finish(new TimeoutError(options.provider,
-              `Stream open timeout after ${options.timeoutMs}ms`)), options.timeoutMs);
+              `Stream open timeout after ${options.timeoutMs}ms`, options.cancelsCall)), options.timeoutMs);
           }
           if (options.bodyTimeoutMs && options.bodyTimeoutMs > 0) {
             bodyTimer = setTimeout(() => finish(new TimeoutError(options.provider,
-              `Stream timeout after ${options.bodyTimeoutMs}ms`)), options.bodyTimeoutMs);
+              `Stream timeout after ${options.bodyTimeoutMs}ms`, options.cancelsCall)), options.bodyTimeoutMs);
           }
           const source = await options.open(abort.signal);
           // The provider timeout covers opening only; long generations may keep streaming.

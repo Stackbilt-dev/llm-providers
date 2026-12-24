@@ -90,8 +90,40 @@ export class ModelNotFoundError extends LLMProviderError {
 }
 
 export class TimeoutError extends LLMProviderError {
-  constructor(provider: string, message: string = 'Request timeout') {
+  /**
+   * For a deadline this package enforced: `true` when it aborted the HTTP request,
+   * `false` when a Workers AI call may still be running and billed. Unset for a
+   * timeout the provider reported.
+   */
+  cancelled?: boolean;
+
+  constructor(provider: string, message: string = 'Request timeout', cancelled?: boolean) {
     super(message, 'TIMEOUT', provider, true, 408);
+    if (cancelled !== undefined) this.cancelled = cancelled;
+  }
+}
+
+/**
+ * The caller's `LLMRequest.signal` aborted the request. Never retried, never sent to
+ * another provider, and doesn't count against a provider's health.
+ */
+export class RequestAbortedError extends LLMProviderError {
+  /**
+   * `true` when no provider call is left running: none was in flight, or its HTTP
+   * request was aborted. `false` when a Workers AI call may still be running and
+   * billed: the one in flight, or an earlier attempt at the same request that timed
+   * out. In a tool loop it covers the current turn. A provider may bill for work done
+   * before the abort either way.
+   */
+  cancelled: boolean;
+  /** The signal's `reason`. */
+  reason?: unknown;
+
+  constructor(provider: string, details: { cancelled: boolean; reason?: unknown }) {
+    super('Request aborted by the caller', 'REQUEST_ABORTED', provider, false);
+    this.name = 'RequestAbortedError';
+    this.cancelled = details.cancelled;
+    this.reason = details.reason;
   }
 }
 
