@@ -1280,6 +1280,9 @@ export class LLMProviderFactory {
           markInputTokenCountPartlyEstimated(iterationRequest);
         }
       }
+      // The tools sent on this turn. The caller may change them while it is in flight.
+      const sentTools = iterationRequest.tools;
+      const allowedToolNames = sentTools ? new Set(sentTools.map(tool => tool.function.name)) : undefined;
       const response = await this.generateResponse(iterationRequest);
       lastResponseCost = response.usage.cost;
       cumulativeCost += lastResponseCost;
@@ -1307,9 +1310,6 @@ export class LLMProviderFactory {
       }
 
       const toolResults = [];
-      const allowedToolNames = request.tools
-        ? new Set(request.tools.map(tool => tool.function.name))
-        : undefined;
       for (const toolCall of response.toolCalls) {
         if (opts.abortSignal?.aborted) {
           throw new ToolLoopAbortedError('factory');
