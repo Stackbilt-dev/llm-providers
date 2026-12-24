@@ -1,6 +1,19 @@
-import type { TokenUsage } from '../types.js';
+import type { StreamCompletion, TokenUsage } from '../types.js';
 
 const STREAM_USAGE = Symbol.for('@stackbilt/llm-providers.streamUsage');
+
+const STREAM_FINISH_REASON = Symbol.for('@stackbilt/llm-providers.streamFinishReason');
+
+export type StreamFinishReason = StreamCompletion['finishReason'];
+
+/** `read` returns the reason once the stream's usage has settled. */
+export function attachStreamFinishReason(stream: ReadableStream<string>, read: () => StreamFinishReason): void {
+  Object.defineProperty(stream, STREAM_FINISH_REASON, { value: read });
+}
+
+export function getStreamFinishReason(stream: ReadableStream<string>): (() => StreamFinishReason) | undefined {
+  return (stream as { [STREAM_FINISH_REASON]?: () => StreamFinishReason })[STREAM_FINISH_REASON];
+}
 
 export type UsageTrackedStream = ReadableStream<string> & {
   [STREAM_USAGE]?: Promise<TokenUsage | undefined>;

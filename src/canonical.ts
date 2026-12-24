@@ -110,6 +110,8 @@ export interface CanonicalLLMRequest {
   requirements?: CanonicalRequirements;
   providerOptions?: CanonicalProviderOptions;
   metadata?: CanonicalRequestMetadata;
+  /** See `LLMRequest.signal`. */
+  signal?: AbortSignal;
 }
 
 export interface CanonicalFallbackHop {
@@ -215,6 +217,7 @@ export function normalizeLegacyRequest(request: LLMRequest): CanonicalLLMRequest
   if (request.inputTokenCount !== undefined) canonical.inputTokenCount = request.inputTokenCount;
   const routing = copyRouting(request.routing);
   if (routing) canonical.routing = routing;
+  if (request.signal !== undefined) canonical.signal = request.signal;
   return canonical;
 }
 
@@ -264,6 +267,7 @@ export function canonicalToLLMRequest(request: CanonicalLLMRequest): LLMRequest 
   if (Object.keys(requirements).length > 0) legacy.routingRequirements = requirements;
   const routing = copyRouting(request.routing);
   if (routing) legacy.routing = routing;
+  if (request.signal !== undefined) legacy.signal = request.signal;
   return legacy;
 }
 
@@ -316,7 +320,7 @@ function isCanonicalLLMRequest(request: LLMRequest | CanonicalLLMRequest): reque
 
 const CANONICAL_FIELDS = [
   'messages', 'system', 'model', 'stream', 'sampling', 'inputTokenCount', 'routing', 'tools', 'toolMode',
-  'builtInTools', 'output', 'media', 'workload', 'requirements', 'providerOptions', 'metadata',
+  'builtInTools', 'output', 'media', 'workload', 'requirements', 'providerOptions', 'metadata', 'signal',
 ] as const satisfies ReadonlyArray<keyof CanonicalLLMRequest>;
 
 /** Explicit canonical boundary, including messages + metadata-only requests. */

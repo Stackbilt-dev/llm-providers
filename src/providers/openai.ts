@@ -7,6 +7,7 @@ import type { LLMRequest, LLMResponse, OpenAIConfig, ModelCapabilities, ToolCall
 import { openAIToolResultContent } from '../utils/tool-results.js';
 import { BaseProvider, resolveCfGateway } from './base.js';
 import {
+  RequestAbortedError,
   LLMErrorFactory,
   AuthenticationError,
   ModelNotFoundError,
@@ -15,7 +16,7 @@ import {
 } from '../errors.js';
 import { getProviderDefaultModel } from '../model-catalog.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
-import { readChatStreamEvent } from '../utils/provider-stream.js';
+import { readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
 import { joinReasoning } from '../utils/reasoning.js';
 
 // Minimum envelope `formatResponse` reads. `tool_calls` uses a discriminated
@@ -196,9 +197,9 @@ export class OpenAIProvider extends BaseProvider {
     const startTime = Date.now();
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const openaiRequest = this.formatRequest(request);
-        const httpResponse = await this.makeOpenAIRequest('/chat/completions', openaiRequest, 'POST', request);
+        const httpResponse = await this.makeOpenAIRequest('/chat/completions', openaiRequest, 'POST', request, signal);
 
         if (!httpResponse.ok) {
           throw await LLMErrorFactory.fromFetchResponse('openai', httpResponse);
@@ -208,13 +209,14 @@ export class OpenAIProvider extends BaseProvider {
         validateSchema('openai', data, OPENAI_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as OpenAIResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -576,6 +578,7 @@ export class OpenAIProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
+      signal: request.signal,
       open: async signal => {
         const response = await this.makeOpenAIRequest('/chat/completions', body, 'POST', request, signal);
         if (!response.ok) throw await LLMErrorFactory.fromFetchResponse(this.name, response);
@@ -587,7 +590,7 @@ export class OpenAIProvider extends BaseProvider {
           const usage = this.parseOpenAICompatibleStreamUsage((value as Record<string, unknown>).usage, body.model);
           if (usage) finalUsage = usage;
         }
-        return readChatStreamEvent(this.name, value);
+        return { ...readChatStreamEvent(this.name, value), finishReason: readChatFinishReason(value) };
       },
       usage: () => finalUsage,
       onError: error => {

@@ -362,3 +362,97 @@ describe('managed factory lifecycle', () => {
     await failed;
   });
 });
+
+describe('stream finish reason', () => {
+  const finish = async (frames: string, extra: Partial<LLMRequest> = {}, config: Record<string, unknown> = {}) => {
+    const onRequestEnd = vi.fn();
+    const llm = new LLMProviders({ cloudflare: { ...cf(bytes(frames)).config, ...config }, stateScope: 'client', hooks: { onRequestEnd } });
+    const { stream, completion } = await llm.generateManagedResponseStream({ ...request, model: cfModel, ...extra });
+    await drain(stream);
+    const result = await completion;
+    expect(result.outcome).toBe('success');
+    return { reported: result.finishReason, hook: onRequestEnd.mock.calls[0][0].finishReason };
+  };
+  const text = 'data:{"response":"hello"}\n\n';
+  const usage = (output: number) => `data:{"response":"","usage":{"prompt_tokens":5,"completion_tokens":${output},"total_tokens":${5 + output}}}\n\n`;
+  const chat = (reason: string) => `data:{"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}\n\n`
+    + `data:{"choices":[{"delta":{},"finish_reason":${JSON.stringify(reason)}}]}\n\n`;
+  const done = 'data:[DONE]\n\n';
+
+  it.each(['stop', 'length', 'tool_calls', 'content_filter'])('reports %s from a Workers AI chat stream', async reason => {
+    expect(await finish(chat(reason) + done)).toEqual({ reported: reason, hook: reason });
+  });
+
+  it('infers length on Workers AI only when reported output reaches the limit in effect', async () => {
+    const none = { reported: undefined, hook: 'stop' };
+    const length = { reported: 'length', hook: 'length' };
+    expect(await finish(text + usage(10) + done, { maxTokens: 10 })).toEqual(length);
+    expect(await finish(text + usage(9) + done, { maxTokens: 10 })).toEqual(none);
+    expect(await finish(text + usage(20) + done, {}, { defaultMaxTokens: 20 })).toEqual(length);
+    // This model's documented default is 256.
+    expect(await finish(text + usage(256) + done, { model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' })).toEqual(length);
+    // Estimated usage, a stated reason and tool calls all rule it out.
+    expect(await finish(text + done, { maxTokens: 1 })).toEqual(none);
+    expect(await finish(chat('stop') + usage(10) + done, { maxTokens: 10 })).toEqual({ reported: 'stop', hook: 'stop' });
+    expect(await finish(chat('new_reason') + usage(10) + done, { maxTokens: 10 })).toEqual(none);
+    expect(await finish(text + 'data:{"response":"","tool_calls":[{"name":"f","arguments":{}}]}\n\n' + usage(10) + done,
+      { maxTokens: 10 })).toEqual(none);
+  });
+
+  it.each([
+    ['openai', 'gpt-4o-mini'], ['groq', 'openai/gpt-oss-120b'],
+    ['cerebras', 'zai-glm-4.7'], ['nvidia', 'nvidia/llama-3.1-nemotron-70b-instruct'],
+  ])('reports length from %s', async (provider, model) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(bytes(chat('length') + done))));
+    const llm = new LLMProviders({ [provider]: { apiKey: 'k' }, stateScope: 'client' });
+    const { stream, completion } = await llm.generateManagedResponseStream({ ...request, model });
+    expect(await drain(stream)).toBe('hello');
+    expect(await completion).toMatchObject({ provider, finishReason: 'length' });
+  });
+
+  it.each([
+    ['end_turn', 'stop'], ['stop_sequence', 'stop'], ['max_tokens', 'length'], ['model_context_window_exceeded', 'length'],
+    ['tool_use', 'tool_calls'], ['refusal', 'content_filter'], ['pause_turn', undefined],
+  ])('maps %s from Anthropic', async (native, reason) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(bytes(
+      'data:{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}\n\n'
+      + `data:{"type":"message_delta","delta":{"stop_reason":"${native}"},"usage":{"output_tokens":3}}\n\n`
+      + 'data:{"type":"message_stop"}\n\n'))));
+    const llm = new LLMProviders({ anthropic: { apiKey: 'k' }, stateScope: 'client' });
+    const { stream, completion } = await llm.generateManagedResponseStream({ ...request, model: 'claude-haiku-4-5-20251001' });
+    await drain(stream);
+    expect((await completion).finishReason).toBe(reason);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      id: 'm', type: 'message', role: 'assistant', model: 'claude-haiku-4-5-20251001', content: [{ type: 'text', text: 'hello' }],
+      stop_reason: native, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 3 },
+    })));
+    const response = await llm.generateResponse({ ...request, model: 'claude-haiku-4-5-20251001' });
+    expect(response.finishReason).toBe(reason ?? 'stop');
+  });
+
+  it.each([
+    ['delta', { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'f', arguments: '{}' } }] } }] }],
+    ['message', { choices: [{ message: { content: null, tool_calls: [{ id: 'a', function: { name: 'f', arguments: '{}' } }] } }] }],
+    ['output', { output: [{ type: 'function_call', name: 'f', arguments: '{}' }] }],
+  ])('does not infer length after a tool call in %s shape', async (_shape, chunk) => {
+    const frames = text + `data:${JSON.stringify(chunk)}\n\n` + usage(10) + done;
+    expect(await finish(frames, { maxTokens: 10 })).toEqual({ reported: undefined, hook: 'stop' });
+  });
+
+  it.each([['max_tokens', 'length'], ['pause_turn', undefined]])('reads stop_reason %s from Workers AI', async (native, reason) => {
+    const frames = text + `data:{"response":"","stop_reason":"${native}"}\n\n` + usage(10) + done;
+    expect(await finish(frames, { maxTokens: 10 })).toEqual({ reported: reason, hook: reason ?? 'stop' });
+  });
+
+  it('is absent when the stream is cancelled before a reason arrives', async () => {
+    const llm = new LLMProviders({ cloudflare: cf(bytes(text + usage(10) + done)).config, stateScope: 'client' });
+    const { stream, completion } = await llm.generateManagedResponseStream({ ...request, model: cfModel, maxTokens: 10 });
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    const result = await completion;
+    expect(result.outcome).toBe('cancelled');
+    expect('finishReason' in result).toBe(false);
+  });
+});

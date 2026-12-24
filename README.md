@@ -191,7 +191,7 @@ const llm = LLMProviders.fromEnv(env, {
 
 Since 1.27.0, non-streaming Workers AI binding calls also use `BaseProvider`'s default `timeout` of 30,000 ms, so calls without an explicit deadline are limited to 30 seconds per attempt (before 1.27.0 they had no limit). The deadline applies per attempt, not to the whole operation: `TimeoutError` is retryable, and the default of three retries means one logical request can take four attempts plus backoff. Timeouts count as circuit-breaker failures; after three failures, a pinned slow model with `allowFallback: false` raises `CircuitBreakerOpenError`. The factory may also fall back to another provider after a `TIMEOUT`.
 
-For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. The binding API documents no abort signal, so a timed-out call stops being awaited but may continue running alongside retries and may still incur charges. For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
+For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. A timed-out call stops being awaited but may continue running alongside retries and may still incur charges, so its `TimeoutError` has `cancelled: false`. For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
 
 ### Cloudflare Workers AI output limits
 
@@ -204,7 +204,7 @@ getCatalogEntry('@cf/zai-org/glm-5.3')?.capabilities.defaultMaxTokens;          
 ```
 
 - **`defaultMaxTokens`** is the default from the model's API schema on Cloudflare's model page, for every active `@cf/` model in the catalog (the AI Gateway entries such as `anthropic/claude-opus-4.8` have none). It is absent where the schema states none (the Kimi, Qwen3.8, GLM, DeepSeek V4, Gemma 4 and Nemotron models). Cloudflare documents no maximum output for any of them; the context window is the only ceiling.
-- **Cut-off answers:** many of these models (Llama, Mistral, Granite, QwQ and others) return no finish reason, so a cut-off answer used to read as `finishReason: 'stop'`. When such a model reports its output tokens and they reach the limit in effect (your `maxTokens`, else `defaultMaxTokens` below, else the 512 sent on the Llama 3.2 Vision image path, else the model's documented default), the response now says `finishReason: 'length'`, with `lengthCause`. An answer that ends at exactly the limit is reported the same way. A finish reason the model does report is kept, and nothing is inferred without reported usage, after a tool call, or on streams (`StreamCompletion` has no finish reason).
+- **Cut-off answers:** many of these models (Llama, Mistral, Granite, QwQ and others) return no finish reason, so a cut-off answer used to read as `finishReason: 'stop'`. When such a model reports its output tokens and they reach the limit in effect (your `maxTokens`, else `defaultMaxTokens` below, else the 512 sent on the Llama 3.2 Vision image path, else the model's documented default), the response now says `finishReason: 'length'`, with `lengthCause`. An answer that ends at exactly the limit is reported the same way. A finish reason the model does report is kept, and nothing is inferred without reported usage, or after a tool call. Streams report it the same way, without `lengthCause`, in `StreamCompletion.finishReason`.
 - **`outputTokensParameter`** is `'max_completion_tokens'` where the schema marks `max_tokens` as deprecated in favour of it. The adapter still sends `max_tokens`, which those models accept.
 - **A warning:** when a request sets no `maxTokens` on a model whose documented default is 1,024 tokens or fewer, the adapter logs one warning per model, naming the model and its default (never the prompt). It is once per provider instance: `updateConfig({ cloudflare })` builds a new one, so the warning can appear again.
 - **A client-wide default:** set `defaultMaxTokens` in the Cloudflare config to send that limit whenever a request sets none. A request's own `maxTokens` always wins. It is off by default, so nothing sent changes unless you set it; a larger limit can cost more. It is also used for pre-call cost estimates (a request's `maxTokens: 0` still prices the default, as before), replaces the 512 the adapter sends on the Llama 3.2 Vision image path, and is part of the response cache key when set. It must be a positive safe integer: otherwise `new LLMProviders(...)` and `updateConfig` throw `ConfigurationError`, so a bad value never silently moves traffic to your other providers. `updateConfig({ cloudflare })` replaces the whole Cloudflare config, so pass `defaultMaxTokens` again with it. Workload inference ignores output limits. The `contextWindowModelSwitch` target adds only the request's own `maxTokens` to the input, so set it explicitly to reserve output room.
@@ -730,6 +730,35 @@ response.fallback;
 
 `normalizeLLMResponse()` copies the failed attempts into `routing.fallbackChain`. `requestedModel` is the model planned before any fallback rule ran. A factory response-cache hit returns the stored response unchanged, including the `fallback` of the call that produced it, since the cached text is still the substitute's output.
 
+### Deadlines and cancellation
+
+`timeout` in a provider's config covers one attempt. To bound or cancel the whole request, set `signal`:
+
+```typescript
+import { LLMProviders, RequestAbortedError } from '@stackbilt/llm-providers';
+
+const llm = new LLMProviders({
+  cloudflare: { ai: env.AI, timeout: 8_000, maxRetries: 0 }, // one attempt
+  groq: { apiKey: env.GROQ_API_KEY },
+});
+
+try {
+  await llm.generateResponse({ messages, signal: AbortSignal.timeout(20_000) }); // everything
+} catch (error) {
+  if (error instanceof RequestAbortedError) {
+    error.reason;    // the signal's reason, here a TimeoutError DOMException
+    error.cancelled; // false: a Workers AI call may still be running and billed
+  }
+}
+```
+
+- **Leave room for fallback.** Another provider is tried only after every attempt at the first one has failed, so all of them, plus the waits between, must fit well inside the deadline. With the defaults (`timeout` 30 seconds, `maxRetries` 3) a provider that hangs uses up any short deadline: it is never replaced, and its circuit breaker sees no failure. Lower both, as above.
+- **What it covers:** quota checks, response-cache lookups, provider calls, waits between retries, fallbacks, and streams, including one already being read. It works on `generateResponse`, both streaming methods, `generateResponseWithTools`, `classify`, `analyzeImage` and providers called directly. An aborted request is never retried or sent to another provider, and doesn't count against the provider's circuit breaker or metrics.
+- **What stops:** HTTP requests are aborted. On Workers AI the signal is passed to `env.AI.run()`, also when an attempt times out. The binding accepts one, but Cloudflare doesn't document that it stops the run or its billing, so the error says `cancelled: false`. It also says so when an earlier Workers AI attempt at the same request timed out and may still be running.
+- **Accounting:** an aborted non-streaming call records no usage or quota, because the provider reported none. An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`. The abort doesn't wait for `quotaHook.record`, but `completion` does. If the signal aborts after the end of the stream has been read, while usage is still being recorded, the stream closes normally.
+- **Tool loops:** the signal is checked before each turn and each tool. A tool that is already running isn't interrupted; pass it the signal yourself. `ToolLoopOptions.abortSignal` still works as before: it is checked between steps and throws `ToolLoopAbortedError`.
+- `signal` isn't part of the model input or the response cache key.
+
 ## Error Handling
 
 Structured error classes for each failure mode:
@@ -741,6 +770,7 @@ import {
   AuthenticationError,
   CircuitBreakerOpenError,
   TimeoutError,
+  RequestAbortedError,
 } from '@stackbilt/llm-providers';
 
 try {
@@ -752,6 +782,8 @@ try {
     // Provider is temporarily disabled
   } else if (error instanceof AuthenticationError) {
     // Check API key -- will NOT trigger fallback
+  } else if (error instanceof RequestAbortedError) {
+    // Your own `signal` aborted the request -- will NOT trigger fallback
   }
 }
 ```
@@ -785,7 +817,7 @@ const model = getRecommendedModel('COST_EFFECTIVE', ['openai', 'cloudflare']);
 
 Factory streaming can fail over before the first text chunk on eligible provider failures. Authentication and configuration errors stop the request. After output begins, errors propagate to the caller without splicing another provider's answer into the stream.
 
-All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. Workers AI binding calls do not expose an abort signal; if cancelled before the binding returns, the returned reader is cancelled as soon as it becomes available. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries and a Workers runtime concurrency gate remain follow-up work.
+All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. A Workers AI call cancelled before the binding returns has its reader cancelled as soon as it becomes available; the binding gets an abort signal only when the request sets `signal`. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries and a Workers runtime concurrency gate remain follow-up work.
 
 Use the managed result when the request lifetime must include final accounting:
 
@@ -793,8 +825,10 @@ Use the managed result when the request lifetime must include final accounting:
 const { stream, completion } = await llm.generateManagedResponseStream(request);
 ctx.waitUntil(completion);
 await stream.pipeTo(new WritableStream({ write: text => console.log(text) }));
-const result = await completion; // { outcome, emittedChars, usage, provider, model, fallback? }
+const result = await completion; // { outcome, finishReason?, emittedChars, usage, provider, model, fallback? }
 ```
+
+`finishReason: 'length'` means the output was cut off at a token limit. On Workers AI models that report no reason it is inferred from their usage, as in `generateResponse()` (see [output limits](#cloudflare-workers-ai-output-limits)). The field is absent when the provider reported no reason, or one with no equivalent here.
 
 `provider` and `model` name what served the stream, so streamed output can be checked against an allowlist the same way as `generateResponse()` results.
 
@@ -1080,6 +1114,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `BaseProvider` | Abstract base with shared resiliency, metrics, and cost calculation |
 | `QuotaDeniedError` | Terminal local-policy denial; no fallback or provider exhaustion. Extends `QuotaExceededError` (code `QUOTA_EXCEEDED`) for 1.x compatibility; check `instanceof QuotaDeniedError` or `localPolicy` to tell it apart from vendor exhaustion |
 | `CapacityExceededError` | Workers AI is out of capacity for the model. Extends `RateLimitError` (code `RATE_LIMIT`), so it falls back the same way and non-streaming calls retry it |
+| `RequestAbortedError` | The request's `signal` aborted it (code `REQUEST_ABORTED`); never retried, no fallback. Carries `cancelled` and `reason` |
 | `NoRouteError` | No configured route available; a nonretryable configuration error |
 | `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason` |
 | `ReasoningEffortUnsupportedError` | `reasoning.strict` can't be honoured: the model can't take the effort exactly, or no Cloudflare provider can serve the request. Extends `InvalidRequestError`; never triggers fallback |

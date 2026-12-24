@@ -6,9 +6,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 ## [Unreleased]
 
 ### Added
+- `LLMRequest.signal`, an `AbortSignal` that cancels a request or puts a deadline on all of it: quota checks, cache lookups, provider calls, retry waits, fallbacks and streams (#136). It also works on canonical requests, `classify` options and `analyzeImage` input. The request fails with the new `RequestAbortedError` (code `REQUEST_ABORTED`), without a retry or fallback and without counting against the provider's circuit breaker or metrics. Requests without a signal behave as before.
+  - `RequestAbortedError.cancelled` says whether the call in flight was stopped. It is `false` when a Workers AI call, including an earlier attempt that timed out, may still be running: the signal is passed to `env.AI.run()`, but Cloudflare doesn't document that it stops the run or its billing.
+  - Another provider is tried only after every attempt at the first has failed. Lower `timeout` and `maxRetries` so that they fit inside the deadline, or a provider that hangs is never replaced.
+- `TimeoutError.cancelled`, set when this package enforced the deadline: `true` for HTTP providers, `false` for Workers AI, where the call may still be running.
+- `StreamCompletion.finishReason` says why a streamed answer stopped, so one cut off at the token limit (`'length'`) can be told from a complete one (#136). On Workers AI models that report no reason, `'length'` is inferred when the reported output reached the limit, as for non-streaming calls. The field is absent when the provider reported no reason, or one with no equivalent here.
 - `CapacityExceededError`, a `RateLimitError` (code `RATE_LIMIT`) thrown when Workers AI is out of capacity for a model, as opposed to a rate limit of your own (#136).
 
 ### Fixed
+- For streams, `onRequestEnd` reports the provider's finish reason (#136). Before, every completed stream was reported as `'stop'`, including cut-off ones. It is still `'stop'` when `StreamCompletion.finishReason` would be absent.
+- Anthropic answers cut off by the context window (`model_context_window_exceeded`) report `finishReason: 'length'`, and refusals (`refusal`) report `'content_filter'`, streaming or not (#136). Before, both were reported as `'stop'`.
 - Errors thrown by the Workers AI binding are typed by their documented code (#136). Before, callers got them as plain `Error`s, apart from "Bad input", and the retry policy and circuit breaker saw plain `Error`s for all of them. The original is kept as `cause`. Other codes, including account restrictions, are unchanged.
   - Out of capacity (3040) throws `CapacityExceededError` and Workers AI's own timeout (3007) throws `TimeoutError`. Non-streaming calls now retry both before any fallback, like the same errors from other providers. With the default three retries, a capacity error can take about 6 seconds longer to fall back; set `maxRetries` lower to change that. Streams are not retried, as before.
   - **With `fallbackRules: []`, these two errors now fall back to your other providers**, as rate limits and timeouts from other providers already do. Before, they were thrown. Set `allowFallback: false` on a request to keep it on Workers AI.

@@ -17,6 +17,7 @@ import type {
 } from '../types.js';
 import { BaseProvider, resolveCfGateway } from './base.js';
 import {
+  RequestAbortedError,
   LLMErrorFactory,
   AuthenticationError,
   ConfigurationError,
@@ -27,6 +28,7 @@ import {
 import { getProviderDefaultModel, resolveModelId } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
+import { anthropicFinishReason } from '../utils/provider-stream.js';
 import { joinReasoning } from '../utils/reasoning.js';
 import { isValidProviderContent, toolUseIdsMatch } from '../utils/provider-content.js';
 
@@ -258,9 +260,9 @@ export class AnthropicProvider extends BaseProvider {
       && usesJsonPrefill(resolveModelId(request.model || this.getDefaultModel(request)));
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const anthropicRequest = this.formatRequest(request);
-        const httpResponse = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request);
+        const httpResponse = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request, signal);
 
         if (!httpResponse.ok) {
           throw await LLMErrorFactory.fromFetchResponse('anthropic', httpResponse);
@@ -283,13 +285,14 @@ export class AnthropicProvider extends BaseProvider {
         }
 
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options);
+      }, options, request);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -785,16 +788,7 @@ export class AnthropicProvider extends BaseProvider {
   }
 
   private mapStopReason(stopReason: string): 'stop' | 'length' | 'tool_calls' | 'content_filter' {
-    switch (stopReason) {
-      case 'end_turn':
-        return 'stop';
-      case 'max_tokens':
-        return 'length';
-      case 'tool_use':
-        return 'tool_calls';
-      default:
-        return 'stop';
-    }
+    return anthropicFinishReason(stopReason) ?? 'stop';
   }
 
   /**
@@ -873,6 +867,7 @@ export class AnthropicProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
+      signal: request.signal,
       open: async signal => {
         const response = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request, signal);
         if (!response.ok) throw await LLMErrorFactory.fromFetchResponse(this.name, response);
@@ -895,7 +890,8 @@ export class AnthropicProvider extends BaseProvider {
 
         if (event['type'] === 'message_delta') {
           readUsage(event['usage']);
-          return {};
+          const stopReason = (event['delta'] as { stop_reason?: unknown } | null | undefined)?.stop_reason;
+          return { finishReason: anthropicFinishReason(stopReason) };
         }
 
         if (event['type'] !== 'content_block_delta') return {};

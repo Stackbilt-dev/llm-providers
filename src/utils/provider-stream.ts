@@ -1,6 +1,8 @@
-import { LLMErrorFactory, SchemaDriftError, TimeoutError } from '../errors.js';
+import { LLMErrorFactory, RequestAbortedError, SchemaDriftError, TimeoutError } from '../errors.js';
 import type { TokenUsage } from '../types.js';
-import { attachStreamUsage, createStreamUsageTracker } from './stream-usage.js';
+import {
+  attachStreamFinishReason, attachStreamUsage, createStreamUsageTracker, type StreamFinishReason,
+} from './stream-usage.js';
 
 interface StreamEvent { data: string; event: string }
 
@@ -45,12 +47,18 @@ export class SSEDecoder {
 export interface ProviderStreamOptions {
   provider: string;
   open(signal: AbortSignal): Promise<ReadableStream<unknown> | unknown>;
-  event(value: unknown): { text?: string; done?: boolean };
+  event(value: unknown): { text?: string; done?: boolean; finishReason?: StreamFinishReason };
   usage(): TokenUsage | undefined;
+  /** Works out a reason when a stream that ended normally reported none. */
+  inferFinishReason?(): StreamFinishReason;
   /** Deadline for opening the stream (headers / binding return); cleared once the source is available. */
   timeoutMs?: number;
   /** Opt-in total deadline for the whole stream, including the body. Unset means no body deadline. */
   bodyTimeoutMs?: number;
+  /** The caller's signal. Aborting it errors the stream with `RequestAbortedError`. */
+  signal?: AbortSignal;
+  /** Whether aborting `open`'s signal is known to stop the provider call. */
+  cancelsCall?: boolean;
   onError?(error: unknown): void;
   onFinish?(outcome: 'success' | 'error' | 'cancelled', error?: unknown): void;
   mapError?(error: unknown): unknown;
@@ -69,6 +77,12 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   let controller: ReadableStreamDefaultController<string>;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+  let finishReason: StreamFinishReason;
+  const readEvent = (value: unknown) => {
+    const result = options.event(value);
+    if (result.finishReason) finishReason = result.finishReason;
+    return result;
+  };
 
   const cancelReader = (reason?: unknown) => {
     const active = reader;
@@ -86,8 +100,12 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
       try { error = options.mapError?.(error) ?? error; } catch { /* Keep the original. */ }
     }
     abort.abort(error);
+    options.signal?.removeEventListener('abort', onAbort);
     if (timer !== undefined) clearTimeout(timer);
     if (bodyTimer !== undefined) clearTimeout(bodyTimer);
+    if (error === undefined && !cancelled) {
+      try { finishReason ??= options.inferFinishReason?.(); } catch { /* A reason is best effort. */ }
+    }
     try { usage.resolve(options.usage()); }
     catch { usage.resolve(undefined); }
     try { options.onFinish?.(cancelled ? 'cancelled' : error === undefined ? 'success' : 'error', error); }
@@ -101,21 +119,27 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     } else controller.close();
   };
 
+  const onAbort = () => finish(new RequestAbortedError(options.provider, {
+    cancelled: opening === undefined || options.cancelsCall === true, reason: options.signal?.reason,
+  }));
+
   const stream = new ReadableStream<string>({
     start(value) {
       controller = value;
     },
     async pull() {
       try {
+        if (!opening && options.signal?.aborted) { onAbort(); return; }
         if (!opening) opening = (async () => {
+          options.signal?.addEventListener('abort', onAbort, { once: true });
           // Deadlines start when the request is actually sent (first demand), not at construction.
           if (options.timeoutMs && options.timeoutMs > 0) {
             timer = setTimeout(() => finish(new TimeoutError(options.provider,
-              `Stream open timeout after ${options.timeoutMs}ms`)), options.timeoutMs);
+              `Stream open timeout after ${options.timeoutMs}ms`, options.cancelsCall)), options.timeoutMs);
           }
           if (options.bodyTimeoutMs && options.bodyTimeoutMs > 0) {
             bodyTimer = setTimeout(() => finish(new TimeoutError(options.provider,
-              `Stream timeout after ${options.bodyTimeoutMs}ms`)), options.bodyTimeoutMs);
+              `Stream timeout after ${options.bodyTimeoutMs}ms`, options.cancelsCall)), options.bodyTimeoutMs);
           }
           const source = await options.open(abort.signal);
           // The provider timeout covers opening only; long generations may keep streaming.
@@ -124,7 +148,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
             reader = (source as ReadableStream<unknown>).getReader();
             if (terminal) cancelReader();
           } else if (!terminal) {
-            const result = options.event(source);
+            const result = readEvent(source);
             if (result.text) controller.enqueue(result.text);
             finish();
           }
@@ -142,7 +166,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
               const body = value && typeof value === 'object' ? value : {};
               throw LLMErrorFactory.fromHttpResponse(options.provider, 500, body);
             }
-            const result = options.event(value);
+            const result = readEvent(value);
             if (result.text) controller.enqueue(result.text);
             if (result.done) finish();
             if (result.text || result.done) return;
@@ -157,7 +181,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
           } else if (chunk.value instanceof Uint8Array) {
             events = decoder.push(chunk.value);
           } else {
-            const result = options.event(chunk.value);
+            const result = readEvent(chunk.value);
             if (result.text) controller.enqueue(result.text);
             if (result.done) finish();
             if (result.text || result.done) return;
@@ -167,7 +191,35 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     },
     cancel(reason) { finish(reason, true); },
   }, { highWaterMark: 0 });
+  attachStreamFinishReason(stream, () => finishReason);
   return attachStreamUsage(stream, usage.promise);
+}
+
+/** Anthropic's `stop_reason`, or undefined for one with no equivalent here, such as `pause_turn`. */
+export function anthropicFinishReason(stopReason: unknown): StreamFinishReason {
+  switch (stopReason) {
+    case 'end_turn':
+    case 'stop_sequence':
+      return 'stop';
+    case 'max_tokens':
+    case 'model_context_window_exceeded':
+      return 'length';
+    case 'tool_use':
+      return 'tool_calls';
+    case 'refusal':
+      return 'content_filter';
+    default:
+      return undefined;
+  }
+}
+
+const FINISH_REASONS: readonly unknown[] = ['stop', 'length', 'tool_calls', 'content_filter'];
+
+/** The chunk's `choices[0].finish_reason`, when it is one this package reports. */
+export function readChatFinishReason(value: unknown): StreamFinishReason {
+  const choices = (value as { choices?: unknown } | null | undefined)?.choices;
+  const reason: unknown = Array.isArray(choices) ? choices[0]?.finish_reason : undefined;
+  return FINISH_REASONS.includes(reason) ? reason as StreamFinishReason : undefined;
 }
 
 /** Shared Chat Completions delta contract for OpenAI-compatible transports. */
