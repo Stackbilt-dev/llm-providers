@@ -154,7 +154,9 @@ export type {
   RoutingInfo,
 } from './model-catalog.js';
 
-// Checking a model's limits before a call
+// Token estimates and model limits, before a call
+export { estimateTokens } from './estimate-tokens.js';
+export type { TokenEstimate } from './estimate-tokens.js';
 export { checkModelLimits } from './model-limits.js';
 export type { CheckModelLimitsOptions, ModelLimitsCheck } from './model-limits.js';
 export type { OutputTokensSource } from './utils/context-window.js';

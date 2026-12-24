@@ -738,6 +738,33 @@ check?.availableOutputTokens; // 4000: the largest maxTokens that fits
 
 It returns `undefined` for a model outside the catalog. Pass `{ provider }` for a model that several providers host, and `{ defaultMaxTokens }` if your Cloudflare config sets one. For a canonical request, pass `canonicalToLLMRequest(request)`. Unless you set `inputTokenCount`, the input is an estimate that leaves out tool definitions and images, so leave some room. `availableOutputTokens` is only what the window leaves free: no Workers AI model documents a separate maximum output, and other providers may set a lower one.
 
+**Estimating tokens**
+
+`estimateTokens` sizes a text or a list of messages in tokens, without a tokenizer or a call, for example to split a long text or fill a prompt up to a budget:
+
+```typescript
+import { checkModelLimits, estimateTokens } from '@stackbilt/llm-providers';
+
+const { tokens, upperBound } = estimateTokens(notes); // a string, or LLMMessage[]
+
+// Use it in place of the package's own estimate
+const inputTokenCount = estimateTokens(messages).tokens + estimateTokens(systemPrompt).tokens;
+checkModelLimits('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages, systemPrompt, maxTokens: 2_000, inputTokenCount })?.fits;
+```
+
+It is one estimate for all models. We compared it with the published tokenizers of ten open-weight models from the gpt-oss, GLM, DeepSeek, Qwen, Mistral, Granite, Llama and Gemma families, on 1,000-character pieces of text that weren't used to tune it. The figures are the real count divided by the estimate, so 2.0 means twice as many tokens as estimated:
+
+| Text | Middle | 90% of pieces and models | Highest | Highest at 4 characters per token |
+|---|---|---|---|---|
+| English, code, JSON, Markdown | 0.90 | 0.76–1.07 | 1.26 | 1.85 |
+| German, French, Spanish, Polish, Turkish, Vietnamese | 1.13 | 0.73–1.58 | 1.72 | 2.02 |
+| Cyrillic, Greek, Arabic, Hebrew, Indic, Thai, Chinese, Japanese, Korean | 1.01 | 0.66–1.97 | 2.27 | 5.27 |
+
+- **Leave room:** size to about 75% of a budget for English, and half for other languages, which covers nearly all the text measured. Random strings, such as base64, long digit runs or rare characters, can reach 2.0.
+- **`upperBound`** is the text's size in UTF-8 bytes. None of these tokenizers used more than one token per byte, so use it where going over must not happen. It is usually several times the real count. Closed models weren't measured.
+- **Not counted:** the few tokens per message that a model's chat template adds, images, `systemPrompt` and `tools`.
+- **The package's own checks** (`contextWindowRouting`, `contextWindowPinCheck`, `checkModelLimits`) and cost estimates still use four characters per token unless you pass `inputTokenCount`.
+
 ### Pinned models and `allowFallback`
 
 A pinned `model` is tried first, but by default it is not a guarantee: on an eligible failure, or when the pinned provider is skipped (quota-exhausted, circuit open, ledger-limited), another provider and model can serve the request. `fallbackRules: []` removes the rule-based fallbacks only; server errors, network errors, timeouts, rate limits (including Workers AI capacity errors), open circuit breakers, schema drift and `StructuredOutputUnsupportedError` still fall back.
@@ -1225,6 +1252,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `getRecommendedModel(useCase, providers, context?)` | Pick the best active model for a use case |
 | `getRecommendedModelForWorkload(workload, providers, context?)` | Pick a model using gateway-friendly workload classes like `summary`, `planning`, `code_draft`, `long_context`, `tool_loop` |
 | `getProviderDefaultModelForWorkload(provider, workload, context?)` | Provider-scoped workload default with optional `modelPreferences` overrides |
+| `estimateTokens(text \| messages)` | Estimate tokens without a tokenizer or a call, with an upper bound |
 | `checkModelLimits(model, request, options?)` | Compare a request's input plus output limit with a model's context window, without a call |
 | `getRoutingInfo(request, providers?, context?)` | Pre-flight routing snapshot — use case, model, lifecycle, deprecation warning — without dispatching |
 | `runCanaryCheck(provider, golden, liveResponse)` | Compare live response shape against golden fixture |
