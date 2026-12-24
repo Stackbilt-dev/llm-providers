@@ -11,10 +11,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
   - Another provider is tried only after every attempt at the first has failed. Lower `timeout` and `maxRetries` so that they fit inside the deadline, or a provider that hangs is never replaced.
 - `TimeoutError.cancelled`, set when this package enforced the deadline: `true` for HTTP providers, `false` for Workers AI, where the call may still be running.
 - `StreamCompletion.finishReason` says why a streamed answer stopped, so one cut off at the token limit (`'length'`) can be told from a complete one (#136). On Workers AI models that report no reason, `'length'` is inferred when the reported output reached the limit, as for non-streaming calls. The field is absent when the provider reported no reason, or one with no equivalent here.
+- `CapacityExceededError`, a `RateLimitError` (code `RATE_LIMIT`) thrown when Workers AI is out of capacity for a model, as opposed to a rate limit of your own (#136).
 
 ### Fixed
 - For streams, `onRequestEnd` reports the provider's finish reason (#136). Before, every completed stream was reported as `'stop'`, including cut-off ones. It is still `'stop'` when `StreamCompletion.finishReason` would be absent.
 - Anthropic answers cut off by the context window (`model_context_window_exceeded`) report `finishReason: 'length'`, and refusals (`refusal`) report `'content_filter'`, streaming or not (#136). Before, both were reported as `'stop'`.
+- Errors thrown by the Workers AI binding are typed by their documented code (#136). Before, callers got them as plain `Error`s, apart from "Bad input", and the retry policy and circuit breaker saw plain `Error`s for all of them. The original is kept as `cause`. Other codes, including account restrictions, are unchanged.
+  - Out of capacity (3040) throws `CapacityExceededError` and Workers AI's own timeout (3007) throws `TimeoutError`. Non-streaming calls now retry both before any fallback, like the same errors from other providers. With the default three retries, a capacity error can take about 6 seconds longer to fall back; set `maxRetries` lower to change that. Streams are not retried, as before.
+  - **With `fallbackRules: []`, these two errors now fall back to your other providers**, as rate limits and timeouts from other providers already do. Before, they were thrown. Set `allowFallback: false` on a request to keep it on Workers AI.
+  - Daily free allocation used up (3036) throws `QuotaExceededError`, so the factory skips Workers AI for five minutes at a time instead of calling it again on each request. In that time requests go to your other providers, also with `fallbackRules: []`. If no other provider can serve a request in that time, it throws an `LLMProviderError` with code `ALL_PROVIDERS_FAILED` that names `cloudflare: QUOTA_EXHAUSTED`, or `NoRouteError` with `allowFallback: false`.
+  - An invalid or deprecated model (3042, 5007, 5028) throws `ModelNotFoundError`. A request that is incomplete, too large, or has bad data or an unsupported LoRA (3003, 3006, 5004, 5005) throws `InvalidRequestError`.
+  - Requests rejected with these codes for an invalid request or model, or with "Bad input", no longer count against the circuit breaker, as for other providers. Before, a few bad requests could make a healthy Workers AI provider be skipped.
+- When the first matching fallback rule names the provider that just failed, the next matching rule now picks the fallback (#136). Before, that rule had no effect and later rules were ignored. With the built-in rules, a Workers AI capacity error falls back to Anthropic first, when configured, as before this release.
 
 ## [1.29.1] — 2026-12-23
 

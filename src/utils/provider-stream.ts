@@ -95,6 +95,10 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   const finish = (error?: unknown, cancelled = false) => {
     if (terminal) return;
     terminal = true;
+    // Map first, so statistics and the circuit breaker see the error the caller gets.
+    if (error !== undefined && !cancelled) {
+      try { error = options.mapError?.(error) ?? error; } catch { /* Keep the original. */ }
+    }
     abort.abort(error);
     options.signal?.removeEventListener('abort', onAbort);
     if (timer !== undefined) clearTimeout(timer);
@@ -111,7 +115,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
     if (cancelled) return;
     if (error !== undefined) {
       try { options.onError?.(error); } catch { /* Telemetry cannot change transport behavior. */ }
-      controller.error(options.mapError?.(error) ?? error);
+      controller.error(error);
     } else controller.close();
   };
 

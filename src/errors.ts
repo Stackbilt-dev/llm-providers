@@ -36,6 +36,17 @@ export class RateLimitError extends LLMProviderError {
   }
 }
 
+/**
+ * The provider has no capacity for the model right now (Workers AI error 3040), as
+ * opposed to your own rate limit. Handled like a `RateLimitError`, and has its code.
+ */
+export class CapacityExceededError extends RateLimitError {
+  constructor(provider: string, message: string = 'Out of capacity') {
+    super(provider, message);
+    this.name = 'CapacityExceededError';
+  }
+}
+
 export class QuotaExceededError extends LLMProviderError {
   constructor(provider: string, message: string = 'Quota exceeded') {
     super(message, 'QUOTA_EXCEEDED', provider, false, 429);

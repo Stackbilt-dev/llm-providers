@@ -1110,7 +1110,7 @@ export class LLMProviderFactory {
           });
         }
 
-        const fallbackDecision = this.getFallbackDecision(error as Error);
+        const fallbackDecision = this.getFallbackDecision(error as Error, providerName);
         if (!fallbackDecision.shouldFallback || request.allowFallback === false) {
           throw error;
         }
@@ -1242,7 +1242,7 @@ export class LLMProviderFactory {
           timestamp: Date.now(),
         });
 
-        const fallbackDecision = this.getFallbackDecision(err);
+        const fallbackDecision = this.getFallbackDecision(err, providerName);
         if (!fallbackDecision.shouldFallback || request.allowFallback === false) {
           throw error;
         }
@@ -1973,7 +1973,7 @@ export class LLMProviderFactory {
   /**
    * Get fallback routing decision for an error.
    */
-  private getFallbackDecision(error: Error): FallbackDecision {
+  private getFallbackDecision(error: Error, failedProvider?: string): FallbackDecision {
     if (error instanceof LLMProviderError && error.code === 'STREAM_SETTLEMENT_FAILED') return { shouldFallback: false };
     if (error instanceof QuotaDeniedError) return { shouldFallback: false };
     // The caller gave up on the request, not on this provider.
@@ -1994,14 +1994,16 @@ export class LLMProviderFactory {
     }
 
     // Custom fallback rules can provide explicit provider/model routing.
-    for (const rule of this.fallbackRules) {
-      if (this.evaluateFallbackRule(rule, error)) {
-        return {
-          shouldFallback: true,
-          fallbackProvider: rule.fallbackProvider,
-          fallbackModel: rule.fallbackModel
-        };
-      }
+    // A rule that points back at the provider that just failed can't choose the next one,
+    // so a later matching rule gets to.
+    const matching = this.fallbackRules.filter(rule => this.evaluateFallbackRule(rule, error));
+    const rule = matching.find(candidate => candidate.fallbackProvider !== failedProvider) ?? matching[0];
+    if (rule) {
+      return {
+        shouldFallback: true,
+        fallbackProvider: rule.fallbackProvider,
+        fallbackModel: rule.fallbackModel
+      };
     }
 
     // Fallback for circuit breaker, rate limits, and server errors
