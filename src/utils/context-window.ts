@@ -39,3 +39,30 @@ export function largerOwnModel(
 export function requestedOutputTokens(maxTokens: unknown): number {
   return typeof maxTokens === 'number' && Number.isSafeInteger(maxTokens) && maxTokens > 0 ? maxTokens : 0;
 }
+
+/**
+ * Where an output limit came from: the request's `maxTokens`, the configured
+ * `CloudflareConfig.defaultMaxTokens`, the model's documented default in the catalog,
+ * or `'none'` when no limit is known (counted as 0).
+ */
+export type OutputTokensSource = 'request' | 'configured-default' | 'model-default' | 'none';
+
+/**
+ * The output limit in effect for a request on a catalog model, in the order the
+ * Cloudflare adapter applies them. An unusable `maxTokens` counts as 0.
+ */
+export function resolveOutputTokens(
+  entry: Pick<ModelCatalogEntry, 'provider' | 'capabilities'>,
+  maxTokens: unknown,
+  cloudflareDefault: unknown,
+): { outputTokens: number; outputTokensSource: OutputTokensSource } {
+  const usable = requestedOutputTokens(maxTokens);
+  if (usable > 0) return { outputTokens: usable, outputTokensSource: 'request' };
+  if (maxTokens === undefined) {
+    const configured = entry.provider === 'cloudflare' ? requestedOutputTokens(cloudflareDefault) : 0;
+    if (configured > 0) return { outputTokens: configured, outputTokensSource: 'configured-default' };
+    const documented = entry.capabilities.defaultMaxTokens;
+    if (documented !== undefined) return { outputTokens: documented, outputTokensSource: 'model-default' };
+  }
+  return { outputTokens: 0, outputTokensSource: 'none' };
+}

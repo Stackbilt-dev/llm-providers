@@ -154,6 +154,10 @@ export type {
   RoutingInfo,
 } from './model-catalog.js';
 
+// Checking a model's limits before a call
+export { checkModelLimits } from './model-limits.js';
+export type { CheckModelLimitsOptions, ModelLimitsCheck } from './model-limits.js';
+
 // Local imports for use within this file
 import { LLMProviderFactory } from './factory.js';
 import type { ProviderFactoryConfig, CostAnalytics, ProviderHealthEntry } from './factory.js';

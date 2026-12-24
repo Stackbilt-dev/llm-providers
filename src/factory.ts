@@ -78,11 +78,12 @@ import {
   getExecutableRoutingInfo as describeRouting,
   resolveModelId,
   type RoutingInfo,
+  type ModelCatalogEntry,
   type ProviderName,
   type ModelRecommendationUseCase,
 } from './model-catalog.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements, hasExplicitRequirements } from './utils/routing-input.js';
-import { largerOwnModel, requestedOutputTokens } from './utils/context-window.js';
+import { largerOwnModel, requestedOutputTokens, resolveOutputTokens } from './utils/context-window.js';
 import { assertCloudflareDefaultMaxTokens } from './providers/cloudflare-output-limits.js';
 import {
   addToInputTokenCount,
@@ -156,8 +157,14 @@ export interface ProviderFactoryConfig {
    * with a different `fallbackModel`. Models outside
    * the catalog aren't checked. Independent of `contextWindowRouting`, which never
    * skips a pinned model.
+   *
+   * `true` counts the input only. `'input-and-output'` also counts the output limit in
+   * effect, for the pinned model and for every provider it may fall back to: the
+   * request's `maxTokens`, else `CloudflareConfig.defaultMaxTokens` (Workers AI), else
+   * the model's documented default. Use it where the window is shared by input and
+   * output, as Workers AI documents.
    */
-  contextWindowPinCheck?: boolean;
+  contextWindowPinCheck?: boolean | 'input-and-output';
   fallbackRules?: FallbackRule[];
   costOptimization?: boolean;
   /** Minimum routing hint confidence in [0, 1]. Unscored hints count as zero. */
@@ -678,7 +685,7 @@ export class LLMProviderFactory {
         // Undefined when off, so keys for the default config are unchanged.
         contextWindowRouting: this.config.contextWindowRouting === true ? true : undefined,
         contextWindowModelSwitch: this.config.contextWindowModelSwitch === true ? true : undefined,
-        contextWindowPinCheck: this.config.contextWindowPinCheck === true ? true : undefined,
+        contextWindowPinCheck: this.pinCheckMode(),
       }
     ) : undefined;
 
@@ -1819,7 +1826,7 @@ export class LLMProviderFactory {
       }
     }
 
-    // Pinned models (opt-in, contextWindowPinCheck: true). A pinned model in the catalog
+    // Pinned models (opt-in, contextWindowPinCheck). A pinned model in the catalog
     // whose window can't hold the input is never called. With allowFallback: false, or
     // when no other provider in the chain (after the strict-reasoning and vision
     // filters) has a planned model that holds the input, the request throws
@@ -1827,28 +1834,39 @@ export class LLMProviderFactory {
     // whose planned model can't hold the input, is skipped as CONTEXT_WINDOW, and the
     // request falls back to one that fits; a caller's fallback rule revives the pin's
     // provider only with a different model. If no provider that fits can be called
-    // (unavailable), dispatch throws the same error.
+    // (unavailable), dispatch throws the same error. With 'input-and-output', "hold
+    // the input" means the input plus the output limit in effect for each model.
     let pinContextSkip: string | undefined;
     let pinOverflow: PinOverflow | undefined;
-    if (this.config.contextWindowPinCheck === true && pinnedProvider !== undefined && request.messages !== undefined) {
+    const pinCheck = this.pinCheckMode();
+    if (pinCheck !== undefined && pinnedProvider !== undefined && request.messages !== undefined) {
       const pinned = providerModels.get(pinnedProvider);
       const inputTokens = estimateRequestInputTokens(request);
       const entry = pinned === undefined
         ? undefined
         : MODEL_CATALOG.find(candidate => candidate.provider === pinnedProvider && candidate.model === pinned);
-      if (entry !== undefined && !fitsContextWindow(entry, inputTokens)) {
+      const outputFor = (candidate: ModelCatalogEntry) =>
+        resolveOutputTokens(candidate, request.maxTokens, this.config.cloudflare?.defaultMaxTokens);
+      const holds = (candidate: ModelCatalogEntry | undefined): boolean => candidate === undefined
+        || fitsContextWindow(candidate, inputTokens + (pinCheck === 'input-and-output' ? outputFor(candidate).outputTokens : 0));
+      const plannedHolds = (name: string): boolean => {
+        const model = providerModels.get(name);
+        return holds(MODEL_CATALOG.find(candidate => candidate.provider === name && candidate.model === model));
+      };
+      if (entry !== undefined && !holds(entry)) {
         const overflow: PinOverflow = {
           modelProvider: pinnedProvider,
           model: entry.model,
           contextWindow: entry.capabilities.maxContextLength,
           inputTokens,
           inputTokensSource: inputTokenCountSource(request),
+          ...(pinCheck === 'input-and-output' ? outputFor(entry) : {}),
         };
         // Another provider counts only if its planned model can hold the input (models
         // outside the catalog count as fitting); otherwise the skip would just send the
         // oversized input to a model the caller didn't pin.
         const noOtherProvider = !chain.some(name =>
-          name !== pinnedProvider && this.plannedModelFitsContext(name, providerModels.get(name), inputTokens));
+          name !== pinnedProvider && plannedHolds(name));
         if (request.allowFallback === false || noOtherProvider) {
           throw new ContextWindowExceededError({
             ...overflow,
@@ -1865,7 +1883,7 @@ export class LLMProviderFactory {
         // model. If none of the fitting ones can be called, dispatch throws
         // ContextWindowExceededError (see noProviderAttemptedError).
         for (const name of chain) {
-          if (name !== pinnedProvider && !this.plannedModelFitsContext(name, providerModels.get(name), inputTokens)) {
+          if (name !== pinnedProvider && !plannedHolds(name)) {
             contextSkips.add(name);
           }
         }
@@ -1894,6 +1912,12 @@ export class LLMProviderFactory {
       && !this.resilienceContext.exhaustion.isExhausted(name)
       && breakerState === 'CLOSED'
       && (!this.config.ledger || !this.isLedgerLimited(name, false));
+  }
+
+  /** The active `contextWindowPinCheck` mode, or undefined when it is off. */
+  private pinCheckMode(): true | 'input-and-output' | undefined {
+    const mode = this.config.contextWindowPinCheck;
+    return mode === true || mode === 'input-and-output' ? mode : undefined;
   }
 
   /** False only when the model is in the catalog for this provider and its window can't hold the input. */

@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+### Added
+- `checkModelLimits(model, request, options?)` compares a request's input plus its output limit with a model's context window, without a call (#136). It returns both counts and where they came from, whether they fit, and the largest `maxTokens` that would.
+- `contextWindowPinCheck: 'input-and-output'` rejects a pinned request before any call when its input plus output limit is over the model's context window, or sends it to a provider that holds both (#136). `true` still counts the input only, and the option is still off by default. In this mode `ContextWindowExceededError` also carries `outputTokens` and `outputTokensSource`.
+
 ## [1.30.0] — 2026-12-24
 
 Upgrade notes (details below):
