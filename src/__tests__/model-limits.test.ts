@@ -4,12 +4,18 @@
  * `contextWindowPinCheck: 'input-and-output'`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { checkModelLimits, ContextWindowExceededError, getCatalogEntry, LLMProviders, MODEL_CATALOG, NoRouteError } from '../index';
+import {
+  canonicalToLLMRequest, checkModelLimits, ConfigurationError, ContextWindowExceededError, getCatalogEntry, LLMProviders,
+  MODEL_CATALOG, NoRouteError,
+} from '../index';
+import type { CanonicalLLMRequest, OutputTokensSource } from '../index';
 import type { ProviderFactoryConfig } from '../factory';
 import { defaultCircuitBreakerManager } from '../utils/circuit-breaker';
 import { defaultExhaustionRegistry } from '../utils/exhaustion';
 import type { LLMRequest, Tool } from '../types';
 
+const VISION = '@cf/meta/llama-3.2-11b-vision-instruct'; // 128,000-token window
+const images = [{ data: 'AAAA', mimeType: 'image/png' }];
 const LLAMA = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'; // 24,000-token window, 256 output tokens by default
 const messages: LLMRequest['messages'] = [{ role: 'user', content: 'Summarise the attached document.' }];
 
@@ -86,8 +92,33 @@ describe('checkModelLimits', () => {
       .toMatchObject({ provider: 'groq', outputTokensSource: 'none' });
   });
 
-  it.each([0, -5, 1.5, Number.NaN])('counts an unusable maxTokens (%s) as no output', maxTokens => {
+  it.each([0, -5, Number.NaN, Infinity, 'lots', ''])('counts a maxTokens that is no positive number (%s) as no output', value => {
+    const maxTokens = value as number;
     expect(checkModelLimits(LLAMA, { messages, maxTokens })).toMatchObject({ outputTokens: 0, outputTokensSource: 'none' });
+  });
+
+  it.each([[1.5, 2], ['8000', 8_000]])('counts maxTokens %s, which would be sent, as %s', (value, outputTokens) => {
+    expect(checkModelLimits(LLAMA, { messages, maxTokens: value as number })).toMatchObject({ outputTokens, outputTokensSource: 'request' });
+  });
+
+  it('treats a null maxTokens as unset', () => {
+    expect(checkModelLimits(LLAMA, { messages, maxTokens: null as unknown as number })).toMatchObject({ outputTokens: 256, outputTokensSource: 'model-default' });
+  });
+
+  it('counts the 512 sent for images on Llama 3.2 Vision, unless a limit is set', () => {
+    const source: OutputTokensSource = 'adapter-default';
+    expect(checkModelLimits(VISION, { messages, images })).toMatchObject({ outputTokens: 512, outputTokensSource: source });
+    expect(checkModelLimits(VISION, { messages })).toMatchObject({ outputTokens: 256, outputTokensSource: 'model-default' });
+    expect(checkModelLimits(VISION, { messages, images }, { defaultMaxTokens: 900 })).toMatchObject({ outputTokens: 900 });
+    expect(checkModelLimits(VISION, { messages, images, maxTokens: 50 })).toMatchObject({ outputTokens: 50 });
+  });
+
+  it('counts the system prompt and output limit of a canonical request converted with canonicalToLLMRequest', () => {
+    const canonical: CanonicalLLMRequest = {
+      messages: [{ role: 'user', content: 'Hi' }], system: 'x'.repeat(80_000), sampling: { maxTokens: 8_000 },
+    };
+    expect(checkModelLimits(LLAMA, canonicalToLLMRequest(canonical)))
+      .toMatchObject({ inputTokens: 20_001, outputTokens: 8_000, outputTokensSource: 'request', fits: false });
   });
 
   it('never reports a negative number of available output tokens', () => {
@@ -212,6 +243,64 @@ describe("contextWindowPinCheck: 'input-and-output'", () => {
     // Rejected by the adapter as unknown, not by the window check.
     const error = await caught(llm.generateResponse(pinned(5_000_000, { model: '@cf/unknown/model', maxTokens: 10 })));
     expect(error).not.toBeInstanceOf(ContextWindowExceededError);
+  });
+
+  it('counts the 512 that analyzeImage sends when no limit is set', async () => {
+    const { llm, run } = setup();
+    const request = { model: VISION, messages: [{ role: 'user' as const, content: 'Describe it.' }], images };
+    await llm.generateResponse({ ...request, inputTokenCount: 127_488 });
+    expect(run.mock.calls[0][1]).toMatchObject({ max_tokens: 512 });
+    expect(await caught(llm.generateResponse({ ...request, inputTokenCount: 127_489 })))
+      .toMatchObject({ name: 'ContextWindowExceededError', outputTokens: 512, outputTokensSource: 'adapter-default' });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  describe('with contextWindowModelSwitch', () => {
+    const FLASH = 'deepseek-ai/deepseek-v4-flash';
+    const window = getCatalogEntry(FLASH)!.capabilities.maxContextLength;
+    const both = { nvidia: { apiKey: 'test', maxRetries: 0 }, contextWindowModelSwitch: true };
+
+    it('switches a fallback provider that holds the input but not the output', async () => {
+      const { llm, run } = setup(both);
+      const response = await llm.generateResponse(pinned(window - 1_000, { maxTokens: 1_001 }));
+      expect(response.provider).toBe('nvidia');
+      expect(response.contextWindowSwitch?.from).toBe(FLASH);
+      expect(getCatalogEntry(response.contextWindowSwitch!.to)!.capabilities.maxContextLength).toBeGreaterThan(window);
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('leaves the fallback model alone when it holds both', async () => {
+      const { llm } = setup(both);
+      const response = await llm.generateResponse(pinned(window - 1_000, { maxTokens: 1_000 }));
+      expect(response).toMatchObject({ provider: 'nvidia', model: FLASH });
+      expect(response.contextWindowSwitch).toBeUndefined();
+    });
+
+    it("serves a Groq pin at every size up to the larger Cerebras model", async () => {
+      const { llm } = setup({
+        cloudflare: undefined, preferredProvider: 'groq', contextWindowModelSwitch: true,
+        groq: { apiKey: 'test', maxRetries: 0 }, cerebras: { apiKey: 'test', maxRetries: 0 },
+      });
+      for (const count of [127_000, 127_999, 128_001, 129_000]) {
+        const response = await llm.generateResponse(pinned(count, { model: 'llama-3.3-70b-versatile', maxTokens: 2_000 }));
+        expect(response).toMatchObject({ provider: 'cerebras', model: 'zai-glm-4.7' });
+      }
+    });
+
+    it('picks fallback models by input alone when the pin check is true or the request is unpinned', async () => {
+      const inputOnly = setup({ ...both, contextWindowPinCheck: true }).llm;
+      expect(await inputOnly.generateResponse(pinned(window - 1_000, { maxTokens: 1_001 }))).toMatchObject({ model: FLASH });
+      const { llm } = setup({ ...both, cloudflare: undefined, preferredProvider: 'nvidia' });
+      expect(await llm.generateResponse({ messages, inputTokenCount: window - 1_000, maxTokens: 1_001 })).toMatchObject({ model: FLASH });
+    });
+  });
+
+  it('rejects a misspelt mode in the constructor and updateConfig', () => {
+    const misspelt = { contextWindowPinCheck: 'input_and_output' as 'input-and-output' };
+    expect(() => setup(misspelt)).toThrow(ConfigurationError);
+    const { llm } = setup();
+    expect(() => llm.updateConfig(misspelt)).toThrow("contextWindowPinCheck must be true, false or 'input-and-output'");
+    for (const contextWindowPinCheck of [undefined, true, false] as const) expect(() => setup({ contextWindowPinCheck })).not.toThrow();
   });
 
   it('has its own response cache key', async () => {

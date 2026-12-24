@@ -171,7 +171,8 @@ export interface LLMRequest {
    * model the request may be routed or fall back to, although their tokenizers
    * differ, so a count from the largest-counting tokenizer is the safe choice.
    * When set, it replaces the package's character-based estimate (about 4
-   * characters per token) for context-window routing (`contextWindowRouting`),
+   * characters per token) for context-window checks (`contextWindowRouting`,
+   * `contextWindowModelSwitch`, `contextWindowPinCheck` and `checkModelLimits`),
    * route plans and pre-call cost estimates (each provider's
    * `estimateCost`, which is what `quotaHook.check` receives as `estimatedCost`, and
    * `CostTracker.calculateRequestCost`). It is never sent to a provider. Where usage

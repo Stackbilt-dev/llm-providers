@@ -106,7 +106,7 @@ Since 1.28.0, Cloudflare JSON Schema requests use native structured output on su
 
 Use `normalizeCanonicalRequest()` when the input is canonical, especially when it contains only `messages` and `metadata`. Use `normalizeLegacyRequest()` when converting `LLMRequest`. The compatibility helper `normalizeLLMRequest()` detects canonical input from canonical-specific fields; ambiguous shapes default to legacy, so nested identity in a metadata-only canonical request requires the explicit canonical boundary. Legacy system messages are joined in order with blank lines; an explicit `systemPrompt` takes precedence. Canonical conversion remains a compatibility helper: it does not enforce every canonical requirement at execution.
 
-`llm.getRoutingInfo(request)` uses the client's dispatch planner and current provider admission state. It resolves shared model IDs against configured hosts and throws `NoRouteError` when no route is available (`ReasoningEffortUnsupportedError` for a `reasoning.strict` request no Cloudflare provider can serve; with `allowFallback: false`, a pin no configured provider can serve still throws `NoRouteError`; with `contextWindowPinCheck`, a pin too small for the input throws `ContextWindowExceededError`, a `NoRouteError`, when nothing else may serve the request). The exported catalog-level `getRoutingInfo(request, availableProviders)` prefers configured hosts for pinned models and never throws: when no configured provider matches it describes the catalog host, as in 1.21. These are preflight snapshots; health, quota and capacity can change before dispatch. Full hard-requirement enforcement across every fallback remains future work.
+`llm.getRoutingInfo(request)` uses the client's dispatch planner and current provider admission state. It resolves shared model IDs against configured hosts and throws `NoRouteError` when no route is available (`ReasoningEffortUnsupportedError` for a `reasoning.strict` request no Cloudflare provider can serve; with `allowFallback: false`, a pin no configured provider can serve still throws `NoRouteError`; with `contextWindowPinCheck`, a pin too small for the input (or, with `'input-and-output'`, input plus output limit) throws `ContextWindowExceededError`, a `NoRouteError`, when nothing else may serve the request). The exported catalog-level `getRoutingInfo(request, availableProviders)` prefers configured hosts for pinned models and never throws: when no configured provider matches it describes the catalog host, as in 1.21. These are preflight snapshots; health, quota and capacity can change before dispatch. Full hard-requirement enforcement across every fallback remains future work.
 
 ### Image Analysis Observability
 
@@ -662,7 +662,7 @@ response.model;               // 'meta/llama-4-maverick-17b-128e-instruct' (1M)
 response.contextWindowSwitch; // { from: 'deepseek-ai/deepseek-v4-flash', to: 'meta/llama-4-maverick-17b-128e-instruct' }
 ```
 
-- **When it switches:** the provider's planned model can't hold the estimate (or your `inputTokenCount`).
+- **When it switches:** the provider's planned model can't hold the estimate (or your `inputTokenCount`). When `contextWindowPinCheck: 'input-and-output'` rejects a pinned model, the output limit counts too.
 - **Which model:** the provider's highest-ranked catalog model that holds the estimate plus `maxTokens`. It must:
   - be `active`, not a deprecated `compatibility` model;
   - pass the same checks as any planned model (vision, tools, structured output; no retired, thinking-only or explicit-only models);
@@ -716,9 +716,10 @@ const llm = new LLMProviders({ cloudflare: { ai: env.AI }, contextWindowPinCheck
 await llm.generateResponse({ model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', messages, inputTokenCount: 20_000, maxTokens: 8_000 });
 ```
 
-- **The output limit** is the request's `maxTokens`, else `defaultMaxTokens` from the Cloudflare config (Workers AI only), else the model's documented default. With none of these, only the input counts. Defaults that other adapters send on their own, such as Anthropic's, aren't counted.
-- **Fallback providers** must hold both too, each with its own limit. Everything else works as described above.
-- **The error** also carries `outputTokens` and `outputTokensSource` (`'request'`, `'configured-default'`, `'model-default'` or `'none'`).
+- **The output limit** is the request's `maxTokens`, else `defaultMaxTokens` from the Cloudflare config (Workers AI only), else the 512 sent for images on Llama 3.2 Vision, else the model's documented default. With none of these, only the input counts. Defaults that other adapters send on their own, such as Anthropic's, aren't counted.
+- **Fallback providers** must hold both too, each with its own limit. With `contextWindowModelSwitch`, one whose planned model can't hold both switches to a larger model of its own that can. Everything else works as described above.
+- **The error** also carries `outputTokens` and `outputTokensSource` (`'request'`, `'configured-default'`, `'adapter-default'`, `'model-default'` or `'none'`).
+- **A misspelt mode** throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`.
 - **It can reject a request that would have worked:** the model may stop well short of `maxTokens`, and Cloudflare doesn't document what happens when the sum is over the window.
 
 **Checking limits yourself**
@@ -735,7 +736,7 @@ check?.contextWindow;         // 24000
 check?.availableOutputTokens; // 4000: the largest maxTokens that fits
 ```
 
-It returns `undefined` for a model outside the catalog. Pass `{ provider }` for a model that several providers host, and `{ defaultMaxTokens }` if your Cloudflare config sets one. For a canonical request, pass `normalizeCanonicalRequest(request)`. Input is estimated as described above unless you set `inputTokenCount`, so leave some room. `availableOutputTokens` is only what the window leaves free: no Workers AI model documents a separate maximum output, and other providers may set a lower one.
+It returns `undefined` for a model outside the catalog. Pass `{ provider }` for a model that several providers host, and `{ defaultMaxTokens }` if your Cloudflare config sets one. For a canonical request, pass `canonicalToLLMRequest(request)`. Unless you set `inputTokenCount`, the input is an estimate that leaves out tool definitions and images, so leave some room. `availableOutputTokens` is only what the window leaves free: no Workers AI model documents a separate maximum output, and other providers may set a lower one.
 
 ### Pinned models and `allowFallback`
 

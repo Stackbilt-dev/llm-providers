@@ -1108,8 +1108,9 @@ function estimateInputFromContent(request: Partial<LLMRequest> | undefined): num
 
 /**
  * Whether a model's context window can hold an estimated input (from
- * `estimateRequestInputTokens`). Only the input is counted: providers differ on
- * whether `maxTokens` must also fit.
+ * `estimateRequestInputTokens`). Callers pass the input alone, because providers differ
+ * on whether `maxTokens` must also fit, except `contextWindowPinCheck:
+ * 'input-and-output'`, which adds the output limit.
  */
 export function fitsContextWindow(entry: ModelCatalogEntry, estimatedInputTokens: number): boolean {
   return estimatedInputTokens <= entry.capabilities.maxContextLength;

@@ -4,6 +4,7 @@
  */
 
 import type { LLMError } from './types.js';
+import type { OutputTokensSource } from './utils/context-window.js';
 
 export class LLMProviderError extends Error implements LLMError {
   code: string;
@@ -210,14 +211,12 @@ export class ContextWindowExceededError extends NoRouteError {
    * `contextWindowPinCheck: 'input-and-output'`; 0 when no limit is known.
    */
   outputTokens?: number;
-  /**
-   * Where `outputTokens` came from: the request's `maxTokens`, the configured
-   * `CloudflareConfig.defaultMaxTokens`, the model's documented default, or `'none'`.
-   */
-  outputTokensSource?: 'request' | 'configured-default' | 'model-default' | 'none';
+  /** Where `outputTokens` came from. */
+  outputTokensSource?: OutputTokensSource;
   /**
    * Why nothing else was tried: `'allowFallback-false'`, or `'no-other-provider'` when
-   * no other provider with a planned model that holds the input can be called (none
+   * no other provider with a planned model that holds the input (plus its output limit,
+   * when that is counted) can be called (none
    * configured, the rest removed by `reasoning.strict` or image support, their planned
    * models too small, or every provider that fits unavailable or unable to stream).
    */
@@ -230,7 +229,7 @@ export class ContextWindowExceededError extends NoRouteError {
     inputTokens: number;
     inputTokensSource: 'caller' | 'mixed' | 'estimate';
     outputTokens?: number;
-    outputTokensSource?: 'request' | 'configured-default' | 'model-default' | 'none';
+    outputTokensSource?: OutputTokensSource;
     reason: 'allowFallback-false' | 'no-other-provider';
   }) {
     const estimated = details.inputTokensSource === 'estimate'

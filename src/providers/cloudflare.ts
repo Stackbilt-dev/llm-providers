@@ -33,7 +33,13 @@ import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
 import { anthropicFinishReason, readChatFinishReason, readChatStreamEvent } from '../utils/provider-stream.js';
 import { extractThinkBlocks, joinReasoning, lengthCauseFor } from '../utils/reasoning.js';
-import { assertCloudflareDefaultMaxTokens, cloudflareOutputLimits, SMALL_DEFAULT_MAX_TOKENS } from './cloudflare-output-limits.js';
+import {
+  assertCloudflareDefaultMaxTokens,
+  cloudflareOutputLimits,
+  SMALL_DEFAULT_MAX_TOKENS,
+  LLAMA_VISION_RAW_MAX_TOKENS,
+  LLAMA_VISION_RAW_MODELS,
+} from './cloudflare-output-limits.js';
 import { isValidInputTokenCount } from '../utils/input-token-count.js';
 import {
   cloudflareReasoningEffortCapability,
@@ -181,14 +187,6 @@ interface WorkersAIResult {
   type?: string;
   role?: string;
 }
-
-// Models that require the raw { image, prompt } binding format rather than chat/image_url.
-// Add any new CF vision models here if they exhibit the same null-content symptom via the binding.
-// (The chat path returns choices[0].message.content === null through the Workers AI binding,
-// silently producing "".)
-const LLAMA_VISION_RAW_MODELS = new Set([
-  '@cf/meta/llama-3.2-11b-vision-instruct'
-]);
 
 // Cloudflare-managed third-party models that use the Anthropic messages API format
 // rather than the standard Workers AI chat format. These expect { messages, system?,
@@ -819,7 +817,7 @@ export class CloudflareProvider extends BaseProvider {
     return this.runModel(model, {
       image: imageBytes,
       prompt: `${systemPrefix}${lastUserText}${schemaInstruction}`,
-      max_tokens: request.maxTokens ?? this.defaultMaxTokens ?? 512
+      max_tokens: request.maxTokens ?? this.defaultMaxTokens ?? LLAMA_VISION_RAW_MAX_TOKENS
     }, request, { signal }) as Promise<WorkersAIResult>;
   }
 
@@ -1605,7 +1603,7 @@ export class CloudflareProvider extends BaseProvider {
     if (Array.isArray(legacyToolCalls) && legacyToolCalls.length > 0) return reason;
     const visionRaw = LLAMA_VISION_RAW_MODELS.has(model) && (request.images?.length ?? 0) > 0;
     const limit = request.maxTokens ?? this.defaultMaxTokens
-      ?? (visionRaw ? 512 : this.getModelCapabilities()[model]?.defaultMaxTokens);
+      ?? (visionRaw ? LLAMA_VISION_RAW_MAX_TOKENS : this.getModelCapabilities()[model]?.defaultMaxTokens);
     return typeof limit === 'number' && limit > 0 && usage.outputTokens >= limit ? 'length' : reason;
   }
 

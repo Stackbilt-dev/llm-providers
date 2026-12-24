@@ -83,7 +83,7 @@ import {
   type ModelRecommendationUseCase,
 } from './model-catalog.js';
 import { copyRouting, copyRoutingRequirements, explicitRequirements, hasExplicitRequirements } from './utils/routing-input.js';
-import { largerOwnModel, requestedOutputTokens, resolveOutputTokens } from './utils/context-window.js';
+import { assertContextWindowPinCheck, largerOwnModel, requestedOutputTokens, resolveOutputTokens } from './utils/context-window.js';
 import { assertCloudflareDefaultMaxTokens } from './providers/cloudflare-output-limits.js';
 import {
   addToInputTokenCount,
@@ -161,7 +161,9 @@ export interface ProviderFactoryConfig {
    * `true` counts the input only. `'input-and-output'` also counts the output limit in
    * effect, for the pinned model and for every provider it may fall back to: the
    * request's `maxTokens`, else `CloudflareConfig.defaultMaxTokens` (Workers AI), else
-   * the model's documented default. Use it where the window is shared by input and
+   * the model's documented default. With `contextWindowModelSwitch`, a fallback
+   * provider then switches to a larger model when its planned one can't hold both. Any
+   * other string throws `ConfigurationError`. Use it where the window is shared by input and
    * output, as Workers AI documents.
    */
   contextWindowPinCheck?: boolean | 'input-and-output';
@@ -573,6 +575,7 @@ export class LLMProviderFactory {
     // Workers AI and send its traffic to the other providers.
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
     assertRoutingHintMinConfidence(config.routingHintMinConfidence);
+    assertContextWindowPinCheck(config.contextWindowPinCheck);
     this.config = config;
     this.logger = config.logger ?? noopLogger;
     this.hooks = guardHooks(config.hooks ?? noopHooks,
@@ -1757,6 +1760,27 @@ export class LLMProviderFactory {
       chain.splice(0, chain.length, ...enforcing);
     }
 
+    // What contextWindowPinCheck compares with a window: the input, plus, with
+    // 'input-and-output', the output limit in effect for that model.
+    const pinCheck = request.messages !== undefined ? this.pinCheckMode() : undefined;
+    const inputTokens = pinCheck !== undefined || this.config.contextWindowModelSwitch === true
+      ? estimateRequestInputTokens(request)
+      : 0; // not needed
+    const outputFor = (entry: ModelCatalogEntry) =>
+      resolveOutputTokens(entry, request, this.config.cloudflare?.defaultMaxTokens);
+    const pinCheckTokens = (entry: ModelCatalogEntry): number =>
+      inputTokens + (pinCheck === 'input-and-output' ? outputFor(entry).outputTokens : 0);
+    const plannedEntry = (name: string) => {
+      const model = providerModels.get(name);
+      return MODEL_CATALOG.find(entry => entry.provider === name && entry.model === model);
+    };
+    // Models outside the catalog count as fitting.
+    const plannedHolds = (name: string): boolean => {
+      const entry = plannedEntry(name);
+      return entry === undefined || fitsContextWindow(entry, pinCheckTokens(entry));
+    };
+    const pinTooSmall = pinCheck !== undefined && pinnedProvider !== undefined && !plannedHolds(pinnedProvider);
+
     // Larger models (opt-in, contextWindowModelSwitch: true). A provider whose planned
     // model can't hold the estimated input switches to the highest-ranked active model
     // of its own that can hold the input plus maxTokens (see largerOwnModel), ranked
@@ -1766,11 +1790,15 @@ export class LLMProviderFactory {
     // contextWindowRouting on, no switch is made when a provider that can be relied on
     // right now, and that allowFallback: false doesn't trim away, already has a fitting
     // planned model with at least twice the target's window: the skip then sends the
-    // request there instead.
+    // request there instead. When contextWindowPinCheck: 'input-and-output' rejects the
+    // pinned model, the other providers must hold the output too, so that decides
+    // whether they switch, and to which model.
     const modelSwitches = new Map<string, ContextWindowSwitch>();
     if (this.config.contextWindowModelSwitch === true && request.messages !== undefined) {
-      const estimatedInputTokens = estimateRequestInputTokens(request);
-      const requiredTokens = estimatedInputTokens + requestedOutputTokens(request.maxTokens);
+      const countOutput = pinTooSmall && pinCheck === 'input-and-output';
+      const heldTokens = (entry: ModelCatalogEntry): number => countOutput ? pinCheckTokens(entry) : inputTokens;
+      const requiredTokens = (entry: ModelCatalogEntry): number =>
+        countOutput ? pinCheckTokens(entry) : inputTokens + requestedOutputTokens(request.maxTokens);
       const inferredUseCase = inferUseCaseFromRequest(ranking);
       // Only providers that stay in the chain count (allowFallback: false keeps the
       // first alone), and each counts with its model as planned before any switch, so
@@ -1783,7 +1811,7 @@ export class LLMProviderFactory {
           if (other === except || !this.isAvailableForContextRouting(other)) continue;
           const model = plannedBeforeSwitch.get(other);
           const entry = model ? MODEL_CATALOG.find(candidate => candidate.provider === other && candidate.model === model) : undefined;
-          if (entry && fitsContextWindow(entry, estimatedInputTokens)) {
+          if (entry && fitsContextWindow(entry, heldTokens(entry))) {
             largest = Math.max(largest, entry.capabilities.maxContextLength);
           }
         }
@@ -1792,7 +1820,8 @@ export class LLMProviderFactory {
       for (const name of chain) {
         if (name === pinnedProvider) continue;
         const planned = providerModels.get(name);
-        if (planned === undefined || this.plannedModelFitsContext(name, planned, estimatedInputTokens)) continue;
+        const entry = plannedEntry(name);
+        if (planned === undefined || entry === undefined || fitsContextWindow(entry, heldTokens(entry))) continue;
         const plannedUseCase = inferredPlans.has(name) ? inferredUseCase : useCase;
         const ranked = rankModels(plannedUseCase, [name], { request: ranking });
         const larger = largerOwnModel(ranked, name, plannedUseCase, requiredTokens, request);
@@ -1801,7 +1830,7 @@ export class LLMProviderFactory {
           this.config.contextWindowRouting === true &&
           largestReliableWindow(name) >= 2 * larger.capabilities.maxContextLength
         ) continue;
-        this.logger.debug(`[LLMProviderFactory] ${name}: planned model can't hold the estimated input, planning ${larger.model}`);
+        this.logger.debug(`[LLMProviderFactory] ${name}: planned model can't hold the request, planning ${larger.model}`);
         providerModels.set(name, larger.model);
         modelSwitches.set(name, { from: planned, to: larger.model });
       }
@@ -1838,22 +1867,9 @@ export class LLMProviderFactory {
     // the input" means the input plus the output limit in effect for each model.
     let pinContextSkip: string | undefined;
     let pinOverflow: PinOverflow | undefined;
-    const pinCheck = this.pinCheckMode();
-    if (pinCheck !== undefined && pinnedProvider !== undefined && request.messages !== undefined) {
-      const pinned = providerModels.get(pinnedProvider);
-      const inputTokens = estimateRequestInputTokens(request);
-      const entry = pinned === undefined
-        ? undefined
-        : MODEL_CATALOG.find(candidate => candidate.provider === pinnedProvider && candidate.model === pinned);
-      const outputFor = (candidate: ModelCatalogEntry) =>
-        resolveOutputTokens(candidate, request.maxTokens, this.config.cloudflare?.defaultMaxTokens);
-      const holds = (candidate: ModelCatalogEntry | undefined): boolean => candidate === undefined
-        || fitsContextWindow(candidate, inputTokens + (pinCheck === 'input-and-output' ? outputFor(candidate).outputTokens : 0));
-      const plannedHolds = (name: string): boolean => {
-        const model = providerModels.get(name);
-        return holds(MODEL_CATALOG.find(candidate => candidate.provider === name && candidate.model === model));
-      };
-      if (entry !== undefined && !holds(entry)) {
+    if (pinTooSmall && pinnedProvider !== undefined) {
+      const entry = plannedEntry(pinnedProvider);
+      if (entry !== undefined) {
         const overflow: PinOverflow = {
           modelProvider: pinnedProvider,
           model: entry.model,
@@ -2233,6 +2249,7 @@ export class LLMProviderFactory {
   updateConfig(config: Partial<ProviderFactoryConfig>): void {
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
     assertRoutingHintMinConfidence(config.routingHintMinConfidence);
+    assertContextWindowPinCheck(config.contextWindowPinCheck);
     this.config = { ...this.config, ...config };
 
     if ('resilienceContext' in config || 'stateScope' in config) {

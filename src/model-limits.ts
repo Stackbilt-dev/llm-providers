@@ -42,6 +42,10 @@ export interface ModelLimitsCheck {
 /**
  * Compares a request's input plus its output limit with a model's context window,
  * without calling anything. Use it to size a prompt or `maxTokens` before a call.
+ * Without `inputTokenCount` the input is an estimate from the text of the messages and
+ * system prompt; tool definitions and images aren't counted.
+ *
+ * Takes a legacy request: convert a canonical one with `canonicalToLLMRequest` first.
  * Returns undefined for a model (or provider and model) that isn't in the catalog.
  * Checks `model`, not `request.model`. Never throws for an unusable
  * `inputTokenCount`; like the other catalog helpers, it uses the estimate instead.
@@ -58,7 +62,7 @@ export function checkModelLimits(
 
   const contextWindow = entry.capabilities.maxContextLength;
   const inputTokens = estimateRequestInputTokens(request);
-  const output = resolveOutputTokens(entry, request.maxTokens, options.defaultMaxTokens);
+  const output = resolveOutputTokens(entry, request, options.defaultMaxTokens);
   const totalTokens = inputTokens + output.outputTokens;
   return {
     provider: entry.provider,
