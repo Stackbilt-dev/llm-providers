@@ -7,6 +7,7 @@ import type { LLMRequest, LLMResponse, CerebrasConfig, ModelCapabilities, ToolCa
 import { openAIToolResultContent } from '../utils/tool-results.js';
 import { BaseProvider, resolveCfGateway } from './base.js';
 import {
+  RequestAbortedError,
   LLMErrorFactory,
   AuthenticationError,
   ConfigurationError,
@@ -179,9 +180,9 @@ export class CerebrasProvider extends BaseProvider {
     const startTime = Date.now();
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const cerebrasRequest = this.formatRequest(request);
-        const httpResponse = await this.makeCerebrasRequest('/chat/completions', cerebrasRequest, 'POST', request);
+        const httpResponse = await this.makeCerebrasRequest('/chat/completions', cerebrasRequest, 'POST', request, signal);
 
         if (!httpResponse.ok) {
           throw await LLMErrorFactory.fromFetchResponse('cerebras', httpResponse);
@@ -191,13 +192,14 @@ export class CerebrasProvider extends BaseProvider {
         validateSchema('cerebras', data, CEREBRAS_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as CerebrasResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options);
+      }, options, request.signal);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -302,6 +304,7 @@ export class CerebrasProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
+      signal: request.signal,
       open: async signal => {
         const response = await this.makeCerebrasRequest('/chat/completions', body, 'POST', request, signal);
         if (!response.ok) throw await LLMErrorFactory.fromFetchResponse(this.name, response);

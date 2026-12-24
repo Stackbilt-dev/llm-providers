@@ -17,6 +17,7 @@ import type {
 } from '../types.js';
 import { BaseProvider, resolveCfGateway } from './base.js';
 import {
+  RequestAbortedError,
   LLMErrorFactory,
   AuthenticationError,
   ConfigurationError,
@@ -258,9 +259,9 @@ export class AnthropicProvider extends BaseProvider {
       && usesJsonPrefill(resolveModelId(request.model || this.getDefaultModel(request)));
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const anthropicRequest = this.formatRequest(request);
-        const httpResponse = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request);
+        const httpResponse = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request, signal);
 
         if (!httpResponse.ok) {
           throw await LLMErrorFactory.fromFetchResponse('anthropic', httpResponse);
@@ -283,13 +284,14 @@ export class AnthropicProvider extends BaseProvider {
         }
 
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options);
+      }, options, request.signal);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -873,6 +875,7 @@ export class AnthropicProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
+      signal: request.signal,
       open: async signal => {
         const response = await this.makeAnthropicRequest('/v1/messages', anthropicRequest, 'POST', request, signal);
         if (!response.ok) throw await LLMErrorFactory.fromFetchResponse(this.name, response);

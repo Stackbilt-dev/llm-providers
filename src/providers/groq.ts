@@ -7,6 +7,7 @@ import type { LLMRequest, LLMResponse, GroqConfig, ModelCapabilities, ProviderBa
 import { openAIToolResultContent } from '../utils/tool-results.js';
 import { BaseProvider, resolveCfGateway } from './base.js';
 import {
+  RequestAbortedError,
   LLMErrorFactory,
   AuthenticationError,
   ConfigurationError,
@@ -230,9 +231,9 @@ export class GroqProvider extends BaseProvider {
     const startTime = Date.now();
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const groqRequest = this.formatRequest(request);
-        const httpResponse = await this.makeGroqRequest('/chat/completions', groqRequest, 'POST', request);
+        const httpResponse = await this.makeGroqRequest('/chat/completions', groqRequest, 'POST', request, signal);
 
         if (!httpResponse.ok) {
           throw await LLMErrorFactory.fromFetchResponse('groq', httpResponse);
@@ -242,13 +243,14 @@ export class GroqProvider extends BaseProvider {
         validateSchema('groq', data, GROQ_RESPONSE_SCHEMA);
         const formatted = this.formatResponse(data as GroqResponse, Date.now() - startTime);
         return this.withGatewayCacheStatus(formatted, httpResponse);
-      }, options);
+      }, options, request.signal);
 
       this.updateMetrics(response.responseTime, true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -360,6 +362,7 @@ export class GroqProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
+      signal: request.signal,
       open: async signal => {
         const response = await this.makeGroqRequest('/chat/completions', body, 'POST', request, signal);
         if (!response.ok) throw await LLMErrorFactory.fromFetchResponse(this.name, response);

@@ -142,7 +142,7 @@ export class CircuitBreaker {
           'AUTHENTICATION_ERROR', 'INVALID_REQUEST', 'CONTENT_FILTER', 'TOKEN_LIMIT',
           'MODEL_NOT_FOUND', 'CONFIGURATION_ERROR', 'STRUCTURED_OUTPUT_UNSUPPORTED',
           'QUOTA_DENIED', 'QUOTA_EXCEEDED',
-          'TOOL_LOOP_ABORTED', 'TOOL_LOOP_LIMIT',
+          'TOOL_LOOP_ABORTED', 'TOOL_LOOP_LIMIT', 'REQUEST_ABORTED',
         ].includes(error.code)) this.onFailure();
       },
       cancel: () => { settled = true; },

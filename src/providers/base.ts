@@ -24,7 +24,8 @@ import { CircuitBreaker } from '../utils/circuit-breaker.js';
 import { CostTracker } from '../utils/cost-tracker.js';
 import { createProviderStream, type ProviderStreamOptions } from '../utils/provider-stream.js';
 import { defaultResilienceContext } from '../utils/resilience-context.js';
-import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError, LLMErrorFactory } from '../errors.js';
+import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError, RequestAbortedError, LLMErrorFactory } from '../errors.js';
+import { requestSignal, runAbortable, throwIfAborted } from '../utils/abort.js';
 import { assertInputTokenCount, isValidInputTokenCount } from '../utils/input-token-count.js';
 
 /** Per-provider path suffix on the Cloudflare AI Gateway base URL. */
@@ -99,6 +100,8 @@ export abstract class BaseProvider implements LLMProvider {
    * updateConfig() changes options but does not change the adapter's endpoint.
    */
   protected cfGatewayActive = false;
+  /** Whether aborting a call's signal is known to stop the call. False on Workers AI. */
+  protected readonly abortStopsCall: boolean = true;
   protected logger: Logger;
   protected retryManager: RetryManager;
   protected circuitBreaker: CircuitBreaker;
@@ -204,8 +207,8 @@ export abstract class BaseProvider implements LLMProvider {
         }
       });
 
+      // The caller's signal stays connected, so it can also stop a slow body.
       clearTimeout(timeoutId);
-      callerSignal?.removeEventListener('abort', forwardAbort);
       // Browsers hide a manual redirect's status behind an 'opaqueredirect' response.
       if (this.cfGatewayActive && ((response.type as string) === 'opaqueredirect'
         || (response.status >= 300 && response.status < 400))) {
@@ -219,7 +222,7 @@ export abstract class BaseProvider implements LLMProvider {
       callerSignal?.removeEventListener('abort', forwardAbort);
 
       if (timedOut || (!callerSignal?.aborted && error instanceof Error && error.name === 'AbortError')) {
-        throw new TimeoutError(this.name, `Request timeout after ${timeout}ms`);
+        throw new TimeoutError(this.name, `Request timeout after ${timeout}ms`, true);
       }
 
       throw error;
@@ -230,10 +233,17 @@ export abstract class BaseProvider implements LLMProvider {
    * Execute request with circuit breaker and retry logic
    */
   protected async executeWithResiliency<T>(
-    operation: () => Promise<T>,
-    options?: ProviderExecutionOptions
+    operation: (signal?: AbortSignal) => Promise<T>,
+    options?: ProviderExecutionOptions,
+    signal?: AbortSignal
   ): Promise<T> {
-    const execute = () => this.retryManager.execute(operation, 'provider request', result => {
+    throwIfAborted(signal, this.name);
+    const attempt = signal
+      ? () => runAbortable(signal, operation, () => new RequestAbortedError(this.name, {
+        cancelled: this.abortStopsCall, reason: signal.reason,
+      }))
+      : () => operation();
+    const execute = () => this.retryManager.execute(attempt, 'provider request', result => {
       try {
         options?.onAttempt?.({
           attempt: result.attempt,
@@ -246,6 +256,8 @@ export abstract class BaseProvider implements LLMProvider {
       } catch {
         // Observability callbacks must not affect provider execution.
       }
+      }, signal && {
+        signal, error: () => new RequestAbortedError(this.name, { cancelled: true, reason: signal.reason }),
       });
     return this.config.enableCircuitBreaker === false ? execute() : this.getCircuitBreaker().execute(execute);
   }
@@ -257,13 +269,15 @@ export abstract class BaseProvider implements LLMProvider {
     const startedAt = Date.now();
     return createProviderStream({
       ...options,
+      cancelsCall: this.abortStopsCall,
       bodyTimeoutMs: options.bodyTimeoutMs ?? this.config.streamBodyTimeout,
       open: async signal => {
         if (this.config.enableCircuitBreaker !== false) execution = this.getCircuitBreaker().beginExecution();
         dispatched = true;
         return options.open(signal);
       },
-      onFinish: (outcome, error) => {
+      onFinish: (finished, error) => {
+        const outcome = error instanceof RequestAbortedError ? 'cancelled' : finished;
         if (outcome === 'success') execution?.success();
         else if (outcome === 'error') execution?.failure(error);
         else execution?.cancel();
@@ -400,6 +414,7 @@ export abstract class BaseProvider implements LLMProvider {
     }
 
     assertInputTokenCount(request.inputTokenCount, this.name);
+    requestSignal(request, this.name);
 
     if (request.temperature && (request.temperature < 0 || request.temperature > 2)) {
       throw new ConfigurationError(this.name, 'temperature must be between 0 and 2');

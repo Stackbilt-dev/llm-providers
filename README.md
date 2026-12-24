@@ -191,7 +191,7 @@ const llm = LLMProviders.fromEnv(env, {
 
 Since 1.27.0, non-streaming Workers AI binding calls also use `BaseProvider`'s default `timeout` of 30,000 ms, so calls without an explicit deadline are limited to 30 seconds per attempt (before 1.27.0 they had no limit). The deadline applies per attempt, not to the whole operation: `TimeoutError` is retryable, and the default of three retries means one logical request can take four attempts plus backoff. Timeouts count as circuit-breaker failures; after three failures, a pinned slow model with `allowFallback: false` raises `CircuitBreakerOpenError`. The factory may also fall back to another provider after a `TIMEOUT`.
 
-For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. The binding API documents no abort signal, so a timed-out call stops being awaited but may continue running alongside retries and may still incur charges. For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
+For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. A timed-out call stops being awaited but may continue running alongside retries and may still incur charges, so its `TimeoutError` has `cancelled: false`. For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
 
 ### Cloudflare Workers AI output limits
 
@@ -728,6 +728,29 @@ response.fallback;
 
 `normalizeLLMResponse()` copies the failed attempts into `routing.fallbackChain`. `requestedModel` is the model planned before any fallback rule ran. A factory response-cache hit returns the stored response unchanged, including the `fallback` of the call that produced it, since the cached text is still the substitute's output.
 
+### Deadlines and cancellation
+
+`timeout` in a provider's config covers one attempt. To bound or cancel the whole request, set `signal`:
+
+```typescript
+import { RequestAbortedError } from '@stackbilt/llm-providers';
+
+try {
+  await llm.generateResponse({ messages, signal: AbortSignal.timeout(20_000) });
+} catch (error) {
+  if (error instanceof RequestAbortedError) {
+    error.reason;    // the signal's reason, here a TimeoutError DOMException
+    error.cancelled; // false: a Workers AI call may still be running and billed
+  }
+}
+```
+
+- **What it covers:** quota checks, response-cache lookups, provider calls, waits between retries, fallbacks, and streams, including one already being read. It works on `generateResponse`, both streaming methods, `generateResponseWithTools`, `classify`, `analyzeImage` and providers called directly. An aborted request is never retried or sent to another provider, and doesn't count against the provider's circuit breaker or metrics.
+- **What stops:** HTTP requests are aborted. On Workers AI the signal is passed to `env.AI.run()`, also when an attempt times out. The binding accepts one, but Cloudflare doesn't document that it stops the run or its billing, so the error says `cancelled: false`. `cancelled` describes the call in flight at the abort, not earlier attempts that timed out.
+- **Accounting:** an aborted non-streaming call records no usage or quota, because the provider reported none. An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`.
+- **Tool loops:** the signal is checked before each turn and each tool. A tool that is already running isn't interrupted; pass it the signal yourself. `ToolLoopOptions.abortSignal` still works as before: it is checked between steps and throws `ToolLoopAbortedError`.
+- `signal` is never sent to a provider as data and isn't part of the response cache key.
+
 ## Error Handling
 
 Structured error classes for each failure mode:
@@ -783,7 +806,7 @@ const model = getRecommendedModel('COST_EFFECTIVE', ['openai', 'cloudflare']);
 
 Factory streaming can fail over before the first text chunk on eligible provider failures. Authentication and configuration errors stop the request. After output begins, errors propagate to the caller without splicing another provider's answer into the stream.
 
-All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. Workers AI binding calls do not expose an abort signal; if cancelled before the binding returns, the returned reader is cancelled as soon as it becomes available. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries and a Workers runtime concurrency gate remain follow-up work.
+All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. A Workers AI call cancelled before the binding returns has its reader cancelled as soon as it becomes available; the binding gets an abort signal only when the request sets `signal`. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries and a Workers runtime concurrency gate remain follow-up work.
 
 Use the managed result when the request lifetime must include final accounting:
 

@@ -182,6 +182,7 @@ export {
   ReasoningEffortUnsupportedError,
   ModelNotFoundError,
   TimeoutError,
+  RequestAbortedError,
   NetworkError,
   ServerError,
   ContentFilterError,

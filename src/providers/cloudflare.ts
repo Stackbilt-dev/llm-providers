@@ -17,6 +17,7 @@ import type {
 } from '../types.js';
 import { BaseProvider } from './base.js';
 import {
+  RequestAbortedError,
   ConfigurationError,
   InvalidRequestError,
   ReasoningEffortUnsupportedError,
@@ -111,6 +112,7 @@ interface CloudflareRequest {
 interface CloudflareRunOptions {
   gateway?: CloudflareAIGatewayOptions;
   extraHeaders?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 /** Workers AI returns various response shapes depending on the model. */
@@ -243,6 +245,8 @@ export class CloudflareProvider extends BaseProvider {
   supportsTools = true;
   supportsBatching = true;
   supportsVision = true;
+  // The binding takes a signal, but Cloudflare doesn't document that it stops the run.
+  protected readonly abortStopsCall = false;
 
   private ai: Ai;
   private accountId?: string;
@@ -271,7 +275,7 @@ export class CloudflareProvider extends BaseProvider {
     const startTime = Date.now();
 
     try {
-      const response = await this.executeWithResiliency(async () => {
+      const response = await this.executeWithResiliency(async signal => {
         const model = request.model || this.getRecommendedModel(request);
 
         if (!this.models.includes(model)) {
@@ -282,21 +286,22 @@ export class CloudflareProvider extends BaseProvider {
         // The chat/image_url path returns null content via the binding.
         if (LLAMA_VISION_RAW_MODELS.has(model) && (request.images?.length ?? 0) > 0) {
           this.resolveReasoningEffort(request, model);
-          const result = await this.runLlamaVisionRaw(request, model);
+          const result = await this.runLlamaVisionRaw(request, model, signal);
           return this.formatResponse(result as WorkersAIResult, model, request, Date.now() - startTime);
         }
 
         const cloudflareRequest = this.formatRequest(request, model);
-        const result = await this.runModel(model, cloudflareRequest, request);
+        const result = await this.runModel(model, cloudflareRequest, request, { signal });
 
         return this.formatResponse(result as WorkersAIResult, model, request, Date.now() - startTime);
-      }, options);
+      }, options, request.signal);
 
       this.updateMetrics(response.responseTime, true, response.usage?.cost || 0);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
+      if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
       this.updateMetrics(responseTime, false);
       this.logRequest(request, undefined, error as Error);
@@ -765,7 +770,7 @@ export class CloudflareProvider extends BaseProvider {
     };
   }
 
-  private async runLlamaVisionRaw(request: LLMRequest, model: string): Promise<WorkersAIResult> {
+  private async runLlamaVisionRaw(request: LLMRequest, model: string, signal?: AbortSignal): Promise<WorkersAIResult> {
     const responseFormat = request.response_format;
     if (responseFormat?.type === 'json_schema' && request.stream) {
       throw new StructuredOutputUnsupportedError(this.name, 'Cloudflare Workers AI JSON Schema mode does not support streaming');
@@ -814,16 +819,16 @@ export class CloudflareProvider extends BaseProvider {
       image: imageBytes,
       prompt: `${systemPrefix}${lastUserText}${schemaInstruction}`,
       max_tokens: request.maxTokens ?? this.defaultMaxTokens ?? 512
-    }, request) as Promise<WorkersAIResult>;
+    }, request, { signal }) as Promise<WorkersAIResult>;
   }
 
   private runModel(
     model: string,
     input: unknown,
     request: LLMRequest,
-    executionOptions: { enforceTimeout?: boolean } = {}
+    executionOptions: { enforceTimeout?: boolean; signal?: AbortSignal } = {}
   ): Promise<unknown> {
-    const runOptions = this.buildRunOptions(request);
+    const runOptions = this.buildRunOptions(request, executionOptions.signal);
     const ai = this.ai as {
       run(model: string, input: unknown, options?: CloudflareRunOptions): Promise<unknown>;
     };
@@ -845,18 +850,19 @@ export class CloudflareProvider extends BaseProvider {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new TimeoutError(
         this.name,
-        `Request timeout after ${timeoutMs}ms`
+        `Request timeout after ${timeoutMs}ms`,
+        false
       )), timeoutMs);
     });
 
-    // The binding API documents no abort signal, so a timeout abandons the wait
-    // but cannot cancel the underlying call, which may continue running.
+    // A timeout abandons the wait. Without a caller signal nothing asks the binding
+    // to stop, so the underlying call may continue running.
     return Promise.race([operation, timeoutPromise]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
     });
   }
 
-  private buildRunOptions(request: LLMRequest): CloudflareRunOptions | undefined {
+  private buildRunOptions(request: LLMRequest, signal?: AbortSignal): CloudflareRunOptions | undefined {
     const options: CloudflareRunOptions = {};
     const cacheStrategy = request.cache?.strategy;
 
@@ -871,6 +877,8 @@ export class CloudflareProvider extends BaseProvider {
     if (gateway) {
       options.gateway = gateway;
     }
+
+    if (signal) options.signal = signal;
 
     return Object.keys(options).length > 0 ? options : undefined;
   }
@@ -1660,7 +1668,12 @@ export class CloudflareProvider extends BaseProvider {
     return this.createStream({
       provider: this.name,
       timeoutMs: this.config.timeout,
-      open: () => this.runModel(model, cloudflareRequest, request, { enforceTimeout: false }),
+      signal: request.signal,
+      // Only a request with its own signal passes one to the binding, whose support for
+      // it is undocumented; other calls stay as they were.
+      open: signal => this.runModel(model, cloudflareRequest, request, {
+        enforceTimeout: false, signal: request.signal ? signal : undefined,
+      }),
       event: value => {
         let text: string | undefined;
         if (typeof value === 'string') text = value;

@@ -56,6 +56,7 @@ import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamUsage } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
+import { requestSignal, throwIfAborted, waitUnlessAborted } from './utils/abort.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -92,6 +93,7 @@ import {
   markInputTokenCountPartlyEstimated,
 } from './utils/input-token-count.js';
 import {
+  RequestAbortedError,
   LLMProviderError,
   ConfigurationError,
   NoRouteError,
@@ -635,12 +637,18 @@ export class LLMProviderFactory {
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
     request = withResolvedModel(request);
+    const signal = requestSignal(request, 'factory');
+    throwIfAborted(signal, 'factory');
     // Copy before the first await. Cacheability is judged on the original, where
-    // getters and hidden fields are still visible.
-    const snapshot = this.config.responseCache ? snapshotCacheableRequest(request) : undefined;
+    // getters and hidden fields are still visible. The signal isn't part of the identity.
+    const snapshot = this.config.responseCache
+      ? snapshotCacheableRequest('signal' in request ? copyRequest(request, { signal: undefined }) : request) : undefined;
     // Quota hooks get the caller's own metadata, never the copy made for hashing.
     request = snapshot
-      ? copyRequest(snapshot, 'metadata' in snapshot ? { metadata: request.metadata } : {})
+      ? copyRequest(snapshot, {
+        ...('metadata' in snapshot ? { metadata: request.metadata } : {}),
+        ...(signal ? { signal } : {}),
+      })
       : snapshotRequest(request);
     // `metadata` stays live, so settle its routing hint before the first await.
     const decision = resolveRequestUseCase(rankingRequest(snapshot ?? request), this.config);
@@ -693,7 +701,8 @@ export class LLMProviderFactory {
       // Parser and adapter errors can quote the cache value, so report only the stage.
       let failure = 'storage error';
       try {
-        const cached = await this.config.responseCache.get(responseCacheKey!);
+        const { responseCache } = this.config;
+        const cached = await waitUnlessAborted(signal, 'factory', () => responseCache.get(responseCacheKey));
         if (cached !== null) {
           failure = 'invalid JSON';
           const parsed: unknown = JSON.parse(cached);
@@ -703,7 +712,8 @@ export class LLMProviderFactory {
           }
           failure = 'quota check error';
           // A cached completion does not authorize access for a denied tenant.
-          await this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0);
+          await waitUnlessAborted(signal, 'factory',
+            () => this.checkQuota(parsed.provider, this.providers.get(parsed.provider)!, request, parsed.model, 0));
           const cache = mergeCacheObservability(parsed.cache, {
             factory: { status: 'hit', key: responseCacheKey, usageKind: 'historical', currentChargeUsd: 0 }
           });
@@ -721,7 +731,7 @@ export class LLMProviderFactory {
           return response;
         }
       } catch (err) {
-        if (err instanceof QuotaDeniedError) throw err;
+        if (err instanceof QuotaDeniedError || err instanceof RequestAbortedError) throw err;
         this.hooks.onCache?.({
           requestId: request.requestId,
           tenantId: request.tenantId,
@@ -804,7 +814,7 @@ export class LLMProviderFactory {
 
         const providerRequest = this.requestForProvider(request, providerName, providerModels);
         const model = providerRequest.model || provider.models[0] || 'unknown';
-        await this.checkQuota(providerName, provider, providerRequest, model);
+        await waitUnlessAborted(signal, 'factory', () => this.checkQuota(providerName, provider, providerRequest, model));
 
         if (!imageContext) {
           this.hooks.onRequestStart?.({
@@ -1122,6 +1132,8 @@ export class LLMProviderFactory {
 
   async generateManagedResponseStream(request: LLMRequest): Promise<ManagedTextStream> {
     request = snapshotRequest(withResolvedModel(request));
+    const signal = requestSignal(request, 'factory');
+    throwIfAborted(signal, 'factory');
     const planRequest = copyRequest(request, { stream: true });
     const selectionPlan = this.buildProviderPlan(planRequest);
     const providerChain = selectionPlan.chain;
@@ -1161,7 +1173,8 @@ export class LLMProviderFactory {
 
         const providerRequest = this.requestForProvider(request, providerName, providerModels, { stream: true });
         const model = providerRequest.model || provider.models[0] || 'unknown';
-        const estimatedCost = await this.checkQuota(providerName, provider, providerRequest, model);
+        const estimatedCost = await waitUnlessAborted(signal, 'factory',
+          () => this.checkQuota(providerName, provider, providerRequest, model));
 
         this.hooks.onRequestStart?.({
           provider: providerName,
@@ -1314,6 +1327,7 @@ export class LLMProviderFactory {
         if (opts.abortSignal?.aborted) {
           throw new ToolLoopAbortedError('factory');
         }
+        throwIfAborted(iterationRequest.signal, 'factory');
 
         if (allowedToolNames && !allowedToolNames.has(toolCall.function.name)) {
           toolResults.push({
@@ -1411,7 +1425,8 @@ export class LLMProviderFactory {
           maxTokens: options.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt,
-          seed: options.seed
+          seed: options.seed,
+          ...(options.signal ? { signal: options.signal } : {})
         }
       : copyRequest(input, {
           model: options.model ?? input.model,
@@ -1419,7 +1434,8 @@ export class LLMProviderFactory {
           maxTokens: options.maxTokens ?? input.maxTokens,
           response_format: { type: 'json_object' },
           systemPrompt: options.systemPrompt ?? input.systemPrompt ?? systemPrompt,
-          seed: options.seed ?? input.seed
+          seed: options.seed ?? input.seed,
+          ...(options.signal ? { signal: options.signal } : {})
         });
     // The caller's count can't include a system prompt classify supplies (it may
     // hold the whole JSON schema), so add an estimate of it. Replacing the
@@ -1477,7 +1493,8 @@ export class LLMProviderFactory {
         response_format: input.response_format,
         tenantId: input.tenantId,
         requestId: input.requestId,
-        metadata: input.metadata
+        metadata: input.metadata,
+        ...(input.signal ? { signal: input.signal } : {})
       }, context);
       context.totals.finalProvider ??= response.provider;
       context.totals.finalModel ??= response.model;
@@ -1947,6 +1964,8 @@ export class LLMProviderFactory {
   private getFallbackDecision(error: Error): FallbackDecision {
     if (error instanceof LLMProviderError && error.code === 'STREAM_SETTLEMENT_FAILED') return { shouldFallback: false };
     if (error instanceof QuotaDeniedError) return { shouldFallback: false };
+    // The caller gave up on the request, not on this provider.
+    if (error instanceof RequestAbortedError) return { shouldFallback: false };
     // A strict reasoning rejection must surface; no other provider can honour it.
     if (error instanceof ReasoningEffortUnsupportedError) return { shouldFallback: false };
     // Don't fallback for authentication errors
@@ -2283,6 +2302,7 @@ export class LLMProviderFactory {
     // after the fact, matching the non-streaming path's logged quota writes.
     const finish = (outcome: StreamCompletion['outcome']): Promise<StreamCompletion> => {
       if (terminal) return terminal;
+      request.signal?.removeEventListener('abort', onAbort);
       terminal = (async () => {
         // With no provider usage, the cost is the pre-call estimate, so report the
         // caller's input token count (which that estimate priced) when there is one.
@@ -2310,7 +2330,23 @@ export class LLMProviderFactory {
       })();
       return terminal;
     };
+    let output!: ReadableStreamDefaultController<string>;
+    // Settle at once, even when nobody is reading: `completion` may be all that
+    // keeps a Worker alive.
+    const onAbort = () => {
+      if (terminal) return;
+      const { reason } = request.signal!;
+      const error = new RequestAbortedError(providerName, { cancelled: providerName !== 'cloudflare', reason });
+      void finish('cancelled');
+      void reader.cancel(error).catch(() => {});
+      output.error(error);
+    };
     const stream = new ReadableStream<string>({
+      start: controller => {
+        output = controller;
+        if (request.signal?.aborted) onAbort();
+        else request.signal?.addEventListener('abort', onAbort, { once: true });
+      },
       pull: async controller => {
         try {
           if (terminal) return;
