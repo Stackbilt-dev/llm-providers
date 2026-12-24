@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CapacityExceededError, InvalidRequestError, LLMProviderError, LLMProviderFactory, ModelNotFoundError,
   QuotaExceededError, RateLimitError, TimeoutError,
@@ -78,6 +78,50 @@ describe('Workers AI binding errors', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  describe('with other providers configured', () => {
+    afterEach(() => { vi.unstubAllGlobals(); });
+    const order = async (message: string, streaming: boolean, options: Record<string, unknown> = {}, extra = {}) => {
+      const calls: string[] = [];
+      vi.stubGlobal('fetch', async (url: string) => {
+        calls.push(/anthropic|groq|cerebras/.exec(String(url))![0]);
+        return Response.json({ error: { message: 'down' } }, { status: 503 });
+      });
+      const other = { apiKey: 'k', maxRetries: 0 };
+      const llm = new LLMProviderFactory({
+        cloudflare: { ai: { run: async () => { calls.push('cloudflare'); throw bindingError(message); } } as unknown as Ai, maxRetries: 0 },
+        anthropic: other, groq: other, cerebras: other, resilienceContext: new ResilienceContext(), ...options,
+      });
+      await caught(streaming ? llm.generateManagedResponseStream({ ...request, ...extra }) : llm.generateResponse({ ...request, ...extra }));
+      return calls;
+    };
+
+    it.each([false, true])('falls back to Anthropic first by default (streaming=%s)', async streaming => {
+      for (const code of ['3040', '3007', '3036']) {
+        expect((await order(`${code}: x`, streaming)).slice(0, 2)).toEqual(['cloudflare', 'anthropic']);
+      }
+    });
+
+    it.each([false, true])('falls back without rules, unless the request forbids it (streaming=%s)', async streaming => {
+      expect((await order('3040: x', streaming, { fallbackRules: [] })).length).toBeGreaterThan(1);
+      expect(await order('3040: x', streaming, { fallbackRules: [] }, { allowFallback: false })).toEqual(['cloudflare']);
+      expect(await order('3006: x', streaming, { fallbackRules: [] })).toEqual(['cloudflare']);
+    });
+  });
+
+  it('retries capacity errors without streaming only', async () => {
+    const run = vi.fn(async () => { throw bindingError('3040: busy'); });
+    await caught(setup(run, { maxRetries: 3 }).llm.generateManagedResponseStream(request));
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('types an error raised after a stream opened, for the circuit breaker too', async () => {
+    const { llm, failures } = setup(async () => new ReadableStream({
+      pull(controller) { controller.error(bindingError('3006: too large')); },
+    }));
+    expect(await caught(llm.generateManagedResponseStream(request))).toBeInstanceOf(InvalidRequestError);
+    expect(failures()).toBe(0);
+  });
+
   it('is still a RateLimitError for existing handling', () => {
     const error = new CapacityExceededError('cloudflare');
     expect(error).toBeInstanceOf(RateLimitError);
@@ -90,6 +134,9 @@ describe('Workers AI binding errors', () => {
     await caught(llm.generateResponse(request));
     expect(llm.getExhaustedProviders()).toContain('cloudflare');
     expect(await caught(llm.generateResponse({ ...request, allowFallback: false }))).toMatchObject({ code: 'NO_ROUTE' });
+    expect(await caught(llm.generateResponse(request))).toMatchObject({
+      code: 'ALL_PROVIDERS_FAILED', message: expect.stringContaining('cloudflare: QUOTA_EXHAUSTED'),
+    });
     expect(run).toHaveBeenCalledTimes(1);
   });
 });

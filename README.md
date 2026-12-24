@@ -618,6 +618,8 @@ const llm = new LLMProviders({
 });
 ```
 
+The first matching rule that names a provider other than the one that failed decides which is tried next.
+
 Default provider precedence remains Cloudflare → Cerebras → Groq → NVIDIA → Anthropic → OpenAI, but actual dispatch is catalog-driven and can be reordered at runtime by request fit, circuit-breaker state, and ledger burn-rate pressure.
 
 ### Context windows (opt-in)
@@ -706,7 +708,7 @@ try {
 
 ### Pinned models and `allowFallback`
 
-A pinned `model` is tried first, but by default it is not a guarantee: on an eligible failure, or when the pinned provider is skipped (quota-exhausted, circuit open, ledger-limited), another provider and model can serve the request. `fallbackRules: []` removes the rule-based fallbacks only; server errors, network errors, timeouts, schema drift and `StructuredOutputUnsupportedError` still fall back.
+A pinned `model` is tried first, but by default it is not a guarantee: on an eligible failure, or when the pinned provider is skipped (quota-exhausted, circuit open, ledger-limited), another provider and model can serve the request. `fallbackRules: []` removes the rule-based fallbacks only; server errors, network errors, timeouts, rate limits (including Workers AI capacity errors), open circuit breakers, schema drift and `StructuredOutputUnsupportedError` still fall back.
 
 Set `allowFallback: false` on the request to forbid substitution entirely. Only the first planned provider is tried (the pinned model's provider) and its error is rethrown. `NoRouteError` is thrown if no configured provider can serve the pinned model, or if the pinned provider is skipped as quota-exhausted, circuit-open or ledger-limited; the message names the skip, for example `cloudflare: QUOTA_EXHAUSTED`. Without a pin, the same applies to the first planned provider, which with `contextWindowRouting` can also be skipped as too small for the input (`CONTEXT_WINDOW`). With `contextWindowPinCheck`, a pinned model too small for the input throws `ContextWindowExceededError`, a `NoRouteError`, before any call. With `reasoning.strict` and an effort, a pin on another configured provider (for example a Groq model) throws `ReasoningEffortUnsupportedError`; a pin no configured provider can serve still throws `NoRouteError`, because that check runs first. It applies to `generateResponse`, `generateResponseWithTools` and `generateManagedResponseStream`.
 
@@ -1077,7 +1079,7 @@ fs.writeFileSync('fixtures/openai.json', JSON.stringify(shape, null, 2));
 | `NvidiaProvider` | NVIDIA NIM inference (streaming, tools on Llama/Nemotron/Mistral) |
 | `BaseProvider` | Abstract base with shared resiliency, metrics, and cost calculation |
 | `QuotaDeniedError` | Terminal local-policy denial; no fallback or provider exhaustion. Extends `QuotaExceededError` (code `QUOTA_EXCEEDED`) for 1.x compatibility; check `instanceof QuotaDeniedError` or `localPolicy` to tell it apart from vendor exhaustion |
-| `CapacityExceededError` | Workers AI is out of capacity for the model. Extends `RateLimitError` (code `RATE_LIMIT`), so it is retried and falls back the same way |
+| `CapacityExceededError` | Workers AI is out of capacity for the model. Extends `RateLimitError` (code `RATE_LIMIT`), so it falls back the same way and non-streaming calls retry it |
 | `NoRouteError` | No configured route available; a nonretryable configuration error |
 | `ContextWindowExceededError` | With `contextWindowPinCheck`, a pinned model too small for the input when nothing else may serve the request. Extends `NoRouteError` (code `NO_ROUTE`); carries `modelProvider`, `model`, `contextWindow`, `inputTokens`, `inputTokensSource` and `reason` |
 | `ReasoningEffortUnsupportedError` | `reasoning.strict` can't be honoured: the model can't take the effort exactly, or no Cloudflare provider can serve the request. Extends `InvalidRequestError`; never triggers fallback |
