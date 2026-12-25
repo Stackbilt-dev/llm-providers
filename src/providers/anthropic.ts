@@ -287,14 +287,14 @@ export class AnthropicProvider extends BaseProvider {
         return this.withGatewayCacheStatus(formatted, httpResponse);
       }, options, request);
 
-      this.updateMetrics(response.responseTime, true, response.usage.cost);
+      this.updateMetrics(response.responseTime - this.queueTime(response), true, response.usage.cost);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
       if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
-      this.updateMetrics(responseTime, false);
+      this.updateMetrics(responseTime - this.queueTime(error), false);
       this.logRequest(request, undefined, error as Error);
       throw error;
     }

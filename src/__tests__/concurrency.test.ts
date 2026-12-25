@@ -4,6 +4,7 @@ import { CloudflareProvider } from '../providers/cloudflare.js';
 import { GroqProvider } from '../providers/groq.js';
 import type { CloudflareConfig, LLMRequest } from '../types.js';
 import { ConcurrencyLimiter } from '../utils/concurrency.js';
+import { ResilienceContext } from '../utils/resilience-context.js';
 
 const CF = '@cf/openai/gpt-oss-120b';
 const messages: LLMRequest['messages'] = [{ role: 'user', content: 'hello' }];
@@ -12,8 +13,11 @@ const answer = { response: 'hi', usage: { prompt_tokens: 1, completion_tokens: 1
 const never = () => new Promise<never>(() => {});
 const caught = (promise: Promise<unknown>) => promise.then(() => { throw new Error('expected a rejection'); }, error => error);
 const later = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms));
-const sse = () => new ReadableStream<Uint8Array>({
-  start(controller) { controller.enqueue(new TextEncoder().encode('data: {"response":"hi"}\n\n')); },
+const sse = (end = false) => new ReadableStream<Uint8Array>({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('data: {"response":"hi"}\n\n'));
+    if (end) controller.close();
+  },
 });
 
 /** A binding whose calls finish when told to. */
@@ -28,7 +32,116 @@ const options = (run: unknown, config: Partial<CloudflareConfig> = {}): Cloudfla
 const provider = (run: unknown, config: Partial<CloudflareConfig> = {}) => new CloudflareProvider(options(run, config));
 
 describe('maxConcurrentCalls', () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('stops sending waiting calls once the circuit breaker opens', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0); // Admit every call until the breaker is fully open.
+    const run = vi.fn(async () => { await later(1); throw new Error('boom'); });
+    const cf = provider(run, { enableCircuitBreaker: true, resilienceContext: new ResilienceContext() });
+    const errors = await Promise.all(Array.from({ length: 20 }, () => caught(cf.generateResponse(request))));
+    expect(run).toHaveBeenCalledTimes(5);
+    expect(errors.filter(error => error.code === 'CIRCUIT_BREAKER_OPEN')).toHaveLength(15);
+    expect(cf.getHealth().circuitBreakerState).toBe('OPEN');
+  });
+
+  it('does not queue behind a running call when the breaker is already open', async () => {
+    const { run, calls } = manual();
+    const resilienceContext = new ResilienceContext();
+    const cf = provider(run, { enableCircuitBreaker: true, resilienceContext });
+    const first = cf.generateResponse(request);
+    await later();
+    resilienceContext.circuitBreakers.getBreaker('cloudflare').forceOpen();
+    expect(await caught(cf.generateResponse(request))).toMatchObject({ code: 'CIRCUIT_BREAKER_OPEN' });
+    const reader = (await cf.streamResponse(request)).getReader();
+    expect(await caught(reader.read())).toMatchObject({ code: 'CIRCUIT_BREAKER_OPEN' });
+    calls[0]();
+    await first;
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the slot back when the breaker rejects a call whose turn has come', async () => {
+    const { run, calls } = manual();
+    const resilienceContext = new ResilienceContext();
+    const breaker = resilienceContext.circuitBreakers.getBreaker('cloudflare');
+    const cf = provider(run, { enableCircuitBreaker: true, resilienceContext });
+    const first = cf.generateResponse(request);
+    const second = caught(cf.generateResponse(request));
+    await later();
+    breaker.forceOpen();
+    vi.spyOn(Math, 'random').mockReturnValue(0.99); // Turned away even if the breaker is only degraded.
+    calls[0]();
+    await first;
+    expect(await second).toMatchObject({ code: 'CIRCUIT_BREAKER_OPEN' });
+    breaker.reset();
+    const next = cf.generateResponse(request);
+    await later();
+    calls.at(-1)!();
+    expect((await next).message).toBe('hi');
+  });
+
+  it.each(['success', 'failure', 'stream'])('leaves the wait out of latency metrics: %s', async kind => {
+    let count = 0;
+    const run = vi.fn(async () => {
+      if (++count === 1) { await later(150); return answer; }
+      if (kind === 'failure') throw new Error('boom');
+      return kind === 'stream' ? sse(true) : answer;
+    });
+    const cf = provider(run, { resilienceContext: new ResilienceContext() });
+    const durations: number[] = [];
+    const first = cf.generateResponse(request).then(() => cf.resetMetrics());
+    const second = kind === 'stream'
+      ? cf.streamResponse(request).then(async stream => { for await (const _ of stream as unknown as AsyncIterable<string>); })
+      : cf.generateResponse(request, { onAttempt: result => { durations.push(result.durationMs); } })
+        .then(response => { expect(response.responseTime).toBeGreaterThan(100); }, () => {});
+    await Promise.all([first, second]);
+    expect(cf.getMetrics().requestCount).toBe(1);
+    expect(cf.getMetrics().averageLatency).toBeLessThan(75);
+    for (const duration of durations) expect(duration).toBeLessThan(75);
+    expect(durations).toHaveLength(kind === 'stream' ? 0 : 1);
+  });
+
+  it('leaves a retry\'s wait out of its attempt duration', async () => {
+    const run = vi.fn().mockRejectedValueOnce(new Error('3040: Capacity temporarily exceeded'))
+      .mockImplementationOnce(async () => { await later(150); return answer; }).mockResolvedValue(answer);
+    const cf = provider(run, { maxRetries: 1, retryDelay: 1 });
+    vi.spyOn(cf['retryManager'] as unknown as { calculateDelay(): number }, 'calculateDelay').mockReturnValue(1);
+    const durations: number[] = [];
+    await Promise.all([
+      cf.generateResponse(request, { onAttempt: result => { durations.push(result.durationMs); } }),
+      cf.generateResponse(request),
+    ]);
+    expect(durations).toHaveLength(2);
+    expect(durations[1]).toBeLessThan(75);
+  });
+
+  it('makes no call when aborted just after its turn comes', async () => {
+    const { run } = manual();
+    const cf = provider(run);
+    void cf.generateResponse(request);
+    const controller = new AbortController();
+    const second = caught(cf.generateResponse({ ...request, signal: controller.signal }));
+    await later();
+    cf.updateConfig({ maxConcurrentCalls: 2 }); // Gives the second call its slot.
+    controller.abort('stop');
+    expect(await second).toMatchObject({ code: 'REQUEST_ABORTED', cancelled: true });
+    void cf.generateResponse(request);
+    await later();
+    expect(run).toHaveBeenCalledTimes(2); // The first and the last: the slot was given back.
+  });
+
+  it('gives the slot back when a stream is cancelled just after its turn comes', async () => {
+    const { run } = manual();
+    const cf = provider(run);
+    void cf.generateResponse(request);
+    const reader = (await cf.streamResponse(request)).getReader();
+    void reader.read();
+    await later();
+    cf.updateConfig({ maxConcurrentCalls: 2 });
+    await reader.cancel();
+    void cf.generateResponse(request);
+    await later();
+    expect(run).toHaveBeenCalledTimes(2);
+  });
 
   it('runs up to the limit and starts the rest in order', async () => {
     const { run, calls } = manual();
@@ -181,6 +294,25 @@ describe('maxConcurrentCalls', () => {
 });
 
 describe('ConcurrencyLimiter', () => {
+  it('holds a timer only while a call waits', async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new ConcurrencyLimiter(() => 1);
+      const release = await limiter.acquire();
+      expect(vi.getTimerCount()).toBe(0);
+      const controller = new AbortController();
+      const aborted = caught(limiter.acquire(controller.signal));
+      const next = limiter.acquire();
+      expect(vi.getTimerCount()).toBe(2);
+      controller.abort('stop');
+      await aborted;
+      expect(vi.getTimerCount()).toBe(1);
+      release();
+      await next;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('ignores a second release and rejects an aborted signal', async () => {
     const limiter = new ConcurrencyLimiter(() => 1);
     const release = await limiter.acquire();

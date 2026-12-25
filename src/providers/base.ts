@@ -109,6 +109,8 @@ export abstract class BaseProvider implements LLMProvider {
   protected costTracker: CostTracker;
   protected metrics: ProviderMetrics;
   private limiter = new ConcurrencyLimiter(() => this.config.maxConcurrentCalls);
+  /** Time each settled call spent waiting for a slot, by its response or error. */
+  private queueTimes = new WeakMap<object, number>();
 
   constructor(config: ProviderConfig = {}) {
     assertMaxConcurrentCalls(config.maxConcurrentCalls, 'provider');
@@ -256,20 +258,35 @@ export abstract class BaseProvider implements LLMProvider {
         }
       }
       : () => operation();
-    // One slot per attempt, so waits between retries don't hold one.
-    const limited = this.config.maxConcurrentCalls === undefined ? attempt : async () => {
-      const release = await this.limiter.acquire(signal, () => aborted(true));
+    const limited = this.config.maxConcurrentCalls !== undefined;
+    let slot: (() => void) | undefined;
+    let queueTime = 0;
+    let attemptQueueTime = 0;
+    const takeSlot = async () => {
+      const queuedAt = Date.now();
       try {
+        slot = await this.limiter.acquire(signal, () => aborted(true));
         if (signal?.aborted) throw aborted(true); // No call was made yet.
-        return await attempt();
-      } finally { release(); }
+      } finally {
+        attemptQueueTime = Date.now() - queuedAt;
+        queueTime += attemptQueueTime;
+      }
     };
-    const execute = () => this.retryManager.execute(limited, 'provider request', result => {
+    const freeSlot = () => { slot?.(); slot = undefined; };
+    // One slot per attempt. The last one is kept until the breaker knows the outcome,
+    // so the next call in line sees it.
+    const run = !limited ? attempt : async () => {
+      attemptQueueTime = 0;
+      if (!slot) await takeSlot();
+      return attempt();
+    };
+    const execute = () => this.retryManager.execute(run, 'provider request', result => {
+      if (result.willRetry) freeSlot(); // The wait before a retry doesn't hold one.
       try {
         options?.onAttempt?.({
           attempt: result.attempt,
           outcome: result.outcome,
-          durationMs: result.durationMs,
+          durationMs: result.durationMs - attemptQueueTime,
           willRetry: result.willRetry,
           response: result.value as LLMResponse | undefined,
           error: result.error,
@@ -280,7 +297,36 @@ export abstract class BaseProvider implements LLMProvider {
       }, signal && {
         signal, error: () => aborted(true),
       });
-    return this.config.enableCircuitBreaker === false ? execute() : this.getCircuitBreaker().execute(execute);
+    const guarded = () => this.config.enableCircuitBreaker === false
+      ? execute() : this.getCircuitBreaker().execute(execute);
+    if (!limited) return guarded();
+    try {
+      // Wait before asking the breaker for admission: it may open in the meantime.
+      this.assertBreakerNotOpen();
+      await takeSlot();
+      const result = await guarded();
+      this.noteQueueTime(result, queueTime);
+      return result;
+    } catch (error) {
+      this.noteQueueTime(error, queueTime);
+      throw error;
+    } finally { freeSlot(); }
+  }
+
+  /** Checked before waiting for a slot, so an open breaker fails at once and doesn't delay a fallback. */
+  private assertBreakerNotOpen(): void {
+    if (this.config.enableCircuitBreaker === false) return;
+    const breaker = this.getCircuitBreaker();
+    if (breaker.primaryTrafficPct() <= 0) breaker.beginExecution(); // Throws its open error.
+  }
+
+  private noteQueueTime(settled: unknown, ms: number): void {
+    if (settled !== null && typeof settled === 'object') this.queueTimes.set(settled, ms);
+  }
+
+  /** How long a call waited for a slot, given its response or error. Not provider latency. */
+  protected queueTime(settled: unknown): number {
+    return settled !== null && typeof settled === 'object' ? this.queueTimes.get(settled) ?? 0 : 0;
   }
 
   /** Streaming health settles on drain/error; cancellation is neutral. */
@@ -295,6 +341,7 @@ export abstract class BaseProvider implements LLMProvider {
       cancelsCall: this.abortStopsCall,
       bodyTimeoutMs: options.bodyTimeoutMs ?? this.config.streamBodyTimeout,
       admit: this.config.maxConcurrentCalls === undefined ? undefined : async signal => {
+        this.assertBreakerNotOpen();
         const slot = await this.limiter.acquire(signal);
         // The stream may have ended between getting the slot and this line.
         if (finished) slot();

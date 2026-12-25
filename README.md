@@ -859,17 +859,21 @@ const parts = await Promise.all(chunks.map(chunk => llm.generateResponse({ messa
 ```
 
 - **Off by default,** and set per provider. It applies to streaming and non-streaming calls, and each retry waits its turn too. No slot is held between retries or while a tool runs.
-- **Waiting has no time limit of its own.** It isn't part of `timeout`, but it does count in `responseTime` for non-streaming calls. Set `signal` to bound the whole request. An abort while waiting makes no call.
+- **Waiting has no time limit of its own.** It isn't part of `timeout`. Set `signal` to bound the whole request. An abort while waiting makes no call.
+- **Waiting isn't counted as provider latency** in `getMetrics()`, the latency histogram or image telemetry's `latencyMs`. It does count in `responseTime` and `onRequestEnd`'s `durationMs`, which cover the whole call.
+- **The circuit breaker is checked again when a call's turn comes,** so calls still waiting when it opens fail or fall back without being sent. Retries aren't checked again, with or without a limit.
+- **A stalled HTTP reply holds its slot.** For non-streaming calls, `timeout` ends once the headers arrive, so a body that never finishes blocks the queue unless the call has a `signal`.
 - **A stream holds its slot until it ends or is cancelled.** Read it to the end or cancel it, or set `streamBodyTimeout`. With every slot held by a stream, a call that you await before reading on never starts.
 - **It is per client, not per account.** Workers and requests with their own clients don't share it, so it can't keep an account under Cloudflare's [rate limits](https://developers.cloudflare.com/workers-ai/platform/limits/). `updateConfig` on the client starts a new count when it rebuilds its providers.
-- **In a Worker, create the client inside the request** when you use this. With one client shared by several requests, a request that ends early may never give its slot back, and other requests would then wait forever.
+- **Not counted:** `healthCheck()`, image generation with `ImageProvider`, and calls already running when a provider's own `updateConfig` first sets a limit.
+- **In a Worker, always create the client inside the request** when you use this. Don't share it between requests: if one is cut off while it holds or waits for a slot, for example because its caller disconnects, that slot is never given back. With a limit of 1, every later call on that client then waits until its `signal` ends it, or forever. With a compatibility date before 2024-10-14, requests that merely overlap can hang too.
 - **Abandoned Workers AI calls free their slot** as soon as they time out or are aborted, although they [may still be running](#abandoned-workers-ai-calls).
 
 ### Waiting before a retry
 
 When an HTTP provider's error response has a `Retry-After` header, the error carries it as `retryAfterSec`, and non-streaming retries wait at least that long. If it asks for more than 30 seconds, the call isn't retried: it goes to the next provider at once, or fails with the error.
 
-Workers AI errors never have `retryAfterSec`, because the binding doesn't expose response headers. An out-of-capacity call (`CapacityExceededError`) is retried after about 1, 2 and 3 seconds by default.
+Errors from Workers AI itself never have `retryAfterSec`, because the binding doesn't expose response headers. A `CircuitBreakerOpenError` has it for any provider, but there it is this package's own estimate of when the breaker lets calls through again. An out-of-capacity call (`CapacityExceededError`) is retried after about 1, 2 and 3 seconds by default.
 
 ## Error Handling
 
@@ -930,7 +934,7 @@ const model = getRecommendedModel('COST_EFFECTIVE', ['openai', 'cloudflare']);
 
 Factory streaming can fail over before the first text chunk on eligible provider failures. Authentication and configuration errors stop the request. After output begins, errors propagate to the caller without splicing another provider's answer into the stream.
 
-All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. A Workers AI call cancelled before the binding returns has its reader cancelled as soon as it becomes available; the binding gets an abort signal only when the request sets `signal`. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries and a Workers runtime concurrency gate remain follow-up work.
+All adapters decode byte SSE incrementally and read in response to consumer demand. Cancellation cancels the upstream reader and aborts HTTP fetches, including requests still waiting for headers. A Workers AI call cancelled before the binding returns has its reader cancelled as soon as it becomes available; the binding gets an abort signal only when the request sets `signal`. Provider `timeout` covers opening the stream (until headers arrive or the binding returns); once output is flowing, long generations are not cut off. Set `streamBodyTimeout` on a provider for an opt-in total deadline that also covers the body; without it, a stream that opens but never sends a byte is not bounded (as in 1.21). Both deadlines start when the stream is first read, which is when the request is sent. Provider-level pre-output retries remain follow-up work. To cap parallel streams, see [Limiting parallel calls](#limiting-parallel-calls).
 
 Use the managed result when the request lifetime must include final accounting:
 

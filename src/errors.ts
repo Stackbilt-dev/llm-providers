@@ -15,8 +15,9 @@ export class LLMProviderError extends Error implements LLMError {
   quotaExceeded?: boolean;
   /**
    * How many seconds the provider asked to wait before trying again, from an HTTP
-   * response's `Retry-After` header. Unset when it didn't say. Always unset for Workers AI
-   * errors, because the binding doesn't expose response headers.
+   * response's `Retry-After` header. Unset when it didn't say. Never set on errors from
+   * Workers AI itself, because the binding doesn't expose response headers. On
+   * `CircuitBreakerOpenError` it is this package's own estimate, for any provider.
    */
   retryAfterSec?: number;
 

@@ -27,5 +27,6 @@ jobs:
       - run: npm run test:worker-import
       - run: npm run test:worker-cache
       - run: npm run test:worker-gateway
+      - run: npm run test:worker-concurrency
       - run: npm audit --omit=dev
       - run: npm publish --provenance --access public

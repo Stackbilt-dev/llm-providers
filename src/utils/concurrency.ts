@@ -22,9 +22,14 @@ export class ConcurrencyLimiter {
    */
   acquire(signal?: AbortSignal, error?: () => unknown): Promise<() => void> {
     return new Promise((resolve, reject) => {
-      const start = () => {
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
+      const stopWaiting = () => {
+        if (keepAlive !== undefined) clearInterval(keepAlive);
         signal?.removeEventListener('abort', onAbort);
         this.waiting.delete(start);
+      };
+      const start = () => {
+        stopWaiting();
         this.active++;
         let held = true;
         resolve(() => {
@@ -35,13 +40,16 @@ export class ConcurrencyLimiter {
         });
       };
       const onAbort = () => {
-        this.waiting.delete(start);
+        stopWaiting();
         reject(error ? error() : signal!.reason);
       };
       if (signal?.aborted) { onAbort(); return; }
       signal?.addEventListener('abort', onAbort, { once: true });
       this.waiting.add(start);
       this.startWaiting();
+      // Workers ends a request that has no timer or I/O of its own as hung, which would
+      // happen when the slot is held by another request.
+      if (this.waiting.has(start)) keepAlive = setInterval(() => {}, 10_000);
     });
   }
 
