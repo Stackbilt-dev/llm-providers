@@ -21,12 +21,13 @@ const open = (...frames: unknown[]) => new ReadableStream<Uint8Array>({
   },
 });
 
+/** The breaker is off: after a failure it turns away a random share of calls. */
 function setup(run: (...args: any[]) => unknown, cloudflare: Record<string, unknown> = {}, config: Partial<ProviderFactoryConfig> = {}) {
   const records: QuotaRecordInput[] = [];
   const events: AbandonedCallEvent[] = [];
   const ledger = new CreditLedger({ budgets: [{ provider: 'cloudflare', monthlyBudget: 100 }] });
   const llm = new LLMProviderFactory({
-    cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0, timeout: 20, ...cloudflare },
+    cloudflare: { ai: { run } as unknown as Ai, maxRetries: 0, timeout: 20, enableCircuitBreaker: false, ...cloudflare },
     stateScope: 'client', costOptimization: true, ledger,
     quotaHook: { check: async () => ({ allowed: true }), record: async input => { records.push(input); } },
     hooks: { onAbandonedCall: event => { events.push(event); } },
@@ -68,6 +69,38 @@ describe('abandoned Workers AI calls', () => {
     const { llm, records } = setup(never, { defaultMaxTokens: 300 });
     await caught(llm.generateResponse({ model: CF, messages }));
     expect(records).toMatchObject([{ outputTokens: 300, actualCost: estimate({ model: CF, messages }, { defaultMaxTokens: 300 }) }]);
+  });
+
+  it('counts the system prompt, tools and tool results that were sent', async () => {
+    const tools: LLMRequest['tools'] = [{ type: 'function', function: { name: 'f', description: 'd'.repeat(8_000), parameters: {} } }];
+    const history: LLMRequest['messages'] = [
+      ...messages,
+      { role: 'assistant', content: '', toolCalls: [{ id: '1', type: 'function', function: { name: 'f', arguments: 'a'.repeat(40) } }] },
+      { role: 'user', content: '', toolResults: [{ id: '1', output: 'o'.repeat(4_000) }] },
+    ];
+    const full = { ...request, messages: history, systemPrompt: 's'.repeat(40_000), tools };
+    const { llm, records } = setup(never);
+    await caught(llm.generateResponse(full));
+    const inputTokens = 2 + 10 + 1_000 + 10_000 + Math.ceil(JSON.stringify(tools).length / 4);
+    expect(records).toMatchObject([{ inputTokens, outputTokens: 100 }]);
+    // Priced for those tokens; `estimateCost` prices a caller's count the same way.
+    expect(records[0].actualCost).toBeCloseTo(estimate({ ...request, inputTokenCount: inputTokens }), 12);
+
+    // The caller's own count is used as it is.
+    await caught(llm.generateResponse({ ...full, inputTokenCount: 12_345 }));
+    expect(records[1]).toMatchObject({ inputTokens: 12_345 });
+  });
+
+  it.each([
+    ['@cf/qwen/qwen3-30b-a3b-fp8', 2000],
+    [CF, 256],
+    ['@cf/zai-org/glm-5.2', 1000], // No documented default.
+  ])('uses the documented default output limit of %s: %i', async (model, outputTokens) => {
+    const { llm, records } = setup(never);
+    await caught(llm.generateResponse({ model, messages }));
+    await caught(llm.generateManagedResponseStream({ model, messages }));
+    const actualCost = estimate({ model, messages, maxTokens: outputTokens });
+    expect(records).toMatchObject([{ outputTokens, actualCost }, { outputTokens, actualCost }]);
   });
 
   it.each([20, undefined])('records an aborted call once, and nothing for its late answer (timeout %s)', async timeout => {
@@ -205,13 +238,27 @@ describe('abandoned Workers AI calls', () => {
     expect(execute).not.toHaveBeenCalled();
   }, 20_000);
 
+  it('can push a request past a cost fallback rule', async () => {
+    const firstFallback = async (threshold: number) => {
+      const { llm } = setup(never, {}, {
+        groq: { apiKey: 'k', maxRetries: 0 }, cerebras: { apiKey: 'k', maxRetries: 0 },
+        fallbackRules: [{ condition: 'cost', threshold, fallbackProvider: 'groq' }],
+      });
+      fetchMock.mockReset().mockImplementation(async () => new Response('{}', { status: 400 }));
+      await caught(llm.generateResponse(request));
+      return String(fetchMock.mock.calls[0][0]);
+    };
+    expect(await firstFallback(estimate() / 2)).toContain('groq');
+    expect(await firstFallback(estimate() * 2)).toContain('cerebras');
+  });
+
   it('records an abandoned image analysis; its telemetry still says the cost is unknown', async () => {
     const attempts: unknown[] = [];
     const { llm, records } = setup(never, {}, { hooks: { onImageAnalysisAttempt: event => { attempts.push(event); } } });
     await caught(llm.analyzeImage({
       image: { data: 'aGk=', mimeType: 'image/png' }, prompt: 'what', model: '@cf/meta/llama-3.2-11b-vision-instruct',
     }));
-    expect(records).toMatchObject([{ model: '@cf/meta/llama-3.2-11b-vision-instruct', abandoned: true }]);
+    expect(records).toMatchObject([{ model: '@cf/meta/llama-3.2-11b-vision-instruct', outputTokens: 512, abandoned: true }]);
     expect(attempts).toMatchObject([{ costUsd: null, costProvenance: 'unknown' }]);
   });
 
@@ -224,7 +271,7 @@ describe('abandoned Workers AI calls', () => {
   });
 
   it("adds the estimate to a provider's own metrics", async () => {
-    const provider = new CloudflareProvider({ ai: { run: never } as unknown as Ai, maxRetries: 0, timeout: 10 });
+    const provider = new CloudflareProvider({ ai: { run: never } as unknown as Ai, maxRetries: 0, timeout: 10, enableCircuitBreaker: false });
     await caught(provider.generateResponse(request));
     expect(provider.getMetrics().totalCost).toBeCloseTo(estimate(), 12);
     await caught((await provider.streamResponse(request)).getReader().read());

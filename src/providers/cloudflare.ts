@@ -27,7 +27,7 @@ import {
   TimeoutError
 } from '../errors.js';
 import { mapWorkersAIError } from './cloudflare-errors.js';
-import { getProviderDefaultModel } from '../model-catalog.js';
+import { estimateRequestInputTokens, getProviderDefaultModel } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
@@ -325,7 +325,7 @@ export class CloudflareProvider extends BaseProvider {
     if (!capabilities) return 0;
 
     const inputTokens = this.estimateCostInputTokens(request);
-    const outputTokens = this.estimateCostOutputTokens(request);
+    const outputTokens = request.maxTokens || this.defaultMaxTokens || 1000;
 
     return this.calculateCost(inputTokens, outputTokens, model);
   }
@@ -877,14 +877,16 @@ export class CloudflareProvider extends BaseProvider {
 
   /**
    * Count a call that was given up on but may still run and be billed. Nothing reports
-   * its usage, so it is priced like `estimateCost`: the input plus the whole output limit.
+   * its usage, so it is estimated from what was sent. That is more than `estimateCost`
+   * counts: this figure is recorded as spend, not only compared before a call.
    * `counted` is any cost the metrics already include for this call.
    */
   private recordAbandonedCall(request: LLMRequest, counted = 0): void {
     try {
-      const inputTokens = this.estimateCostInputTokens(request);
-      const outputTokens = this.estimateCostOutputTokens(request);
-      const cost = this.estimateCost(request);
+      const model = request.model || this.getRecommendedModel(request);
+      const inputTokens = this.estimateSentInputTokens(request);
+      const outputTokens = this.estimateOutputLimit(request, model);
+      const cost = this.calculateCost(inputTokens, outputTokens, model);
       this.metrics.totalCost += cost - counted;
       reportAbandonedCall(request, {
         inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, cost,
@@ -896,8 +898,18 @@ export class CloudflareProvider extends BaseProvider {
     }
   }
 
-  private estimateCostOutputTokens(request: LLMRequest): number {
-    return request.maxTokens || this.defaultMaxTokens || 1000;
+  /** The caller's count, or the text of the messages, system prompt and tools at four characters per token. */
+  private estimateSentInputTokens(request: LLMRequest): number {
+    const tokens = estimateRequestInputTokens(request);
+    if (isValidInputTokenCount(request.inputTokenCount) || !request.tools?.length) return tokens;
+    return tokens + Math.ceil(JSON.stringify(request.tools).length / 4);
+  }
+
+  /** The output limit the call ran with, or 1000 for a model that documents no default. */
+  private estimateOutputLimit(request: LLMRequest, model: string): number {
+    const visionRaw = LLAMA_VISION_RAW_MODELS.has(model) && (request.images?.length ?? 0) > 0;
+    return request.maxTokens || this.defaultMaxTokens
+      || (visionRaw ? LLAMA_VISION_RAW_MAX_TOKENS : this.getModelCapabilities()[model]?.defaultMaxTokens) || 1000;
   }
 
   private buildRunOptions(request: LLMRequest, signal?: AbortSignal): CloudflareRunOptions | undefined {

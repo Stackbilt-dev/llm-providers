@@ -92,7 +92,7 @@ export interface AbandonedCallEvent {
   model: string;
   requestId?: string;
   tenantId?: string;
-  /** Estimated: the input plus the whole output limit. The real usage is never known. */
+  /** Estimated from the text sent and the output limit; it can be too high or too low. The real usage is never known. */
   usage: TokenUsage;
   timestamp: number;
 }
