@@ -7,7 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [1.31.0] — 2026-12-24
 
-Upgrade note: a `contextWindowPinCheck` string other than `'input-and-output'`, such as `'true'`, now throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`. Before, any string was ignored and left the check off. TypeScript already rejected these values. Nothing else changes unless you use the new features.
+Upgrade notes:
+- A `contextWindowPinCheck` string other than `'input-and-output'`, such as `'true'`, now throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`. Before, any string was ignored and left the check off. TypeScript already rejected these values.
+- The option's type is now `boolean | 'input-and-output'`, so TypeScript code that reads it back from `ProviderFactoryConfig` as a `boolean` no longer compiles; code that only sets it is fine.
+- Nothing else changes unless you use the new features.
 
 ### Added
 - `estimateTokens(text | messages)` estimates tokens without a tokenizer or a call, and gives a cautious upper bound (#136). It is much closer than four characters per token for JSON and non-Latin scripts; the README has the measured error and the languages covered. Context-window checks and cost estimates are unchanged; pass the result as `inputTokenCount` to have them use it.

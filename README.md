@@ -717,7 +717,7 @@ await llm.generateResponse({ model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', 
 ```
 
 - **The output limit** is the request's `maxTokens`, else `defaultMaxTokens` from the Cloudflare config (Workers AI only), else the 512 sent for images on Llama 3.2 Vision, else the model's documented default. With none of these, only the input counts. Defaults that other adapters send on their own, such as Anthropic's, aren't counted.
-- **Fallback providers** must hold both too, each with its own limit. With `contextWindowModelSwitch`, one whose planned model can't hold both switches to a larger model of its own that can. Everything else works as described above.
+- **Fallback providers** must hold both too, each with its own limit, when the pinned model is too small. If it fits but its call fails, fallback providers aren't checked, as with `true`. With `contextWindowModelSwitch`, one whose planned model can't hold both switches to a larger model of its own that can. Everything else works as described above.
 - **The error** also carries `outputTokens` and `outputTokensSource` (`'request'`, `'configured-default'`, `'adapter-default'`, `'model-default'` or `'none'`).
 - **A misspelt mode** throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`.
 - **It can reject a request that would have worked:** the model may stop well short of `maxTokens`, and Cloudflare doesn't document what happens when the sum is over the window.
@@ -762,7 +762,7 @@ It is one estimate for all models. We compared it with the published tokenizers 
 | Greek, Hebrew, Urdu | 1.04 | 0.85–2.22 | 2.71 | 3.84 |
 
 - **Leave room:** filling to 75% of a budget covered all the English, code, JSON and Markdown measured, and half covered the languages in the second and third rows. Allow about a third for Greek, Hebrew and Urdu. Text that is mostly numbers, such as logs and CSV, can go over 75%.
-- **Not measured:** other languages, whose weights are guesses, and closed models. Meaningless text can be much further off: up to about 2 times the estimate for base64 or long digit runs, 3 for random letters, and 5 for a few rare characters.
+- **Not measured:** other languages, whose weights are guesses, and closed models. Meaningless text can be much further off: up to about 2 times the estimate for base64 or long digit runs, 3 for random letters, and about 7 for a few rare characters.
 - **`upperBound`** is the text's size in UTF-8 bytes. It is a cautious ceiling, usually several times the real count, but not a guarantee: Qwen's tokenizer rewrites a few rare characters into longer forms, which took up to two tokens per byte.
 - **Not counted:** the few tokens per message that a model's chat template adds, images, redacted thinking, `systemPrompt` and `tools`.
 - **The package's own checks** (`contextWindowRouting`, `contextWindowPinCheck`, `checkModelLimits`) and cost estimates still use four characters per token unless you pass `inputTokenCount`.

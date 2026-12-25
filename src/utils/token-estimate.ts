@@ -16,7 +16,7 @@ const SCRIPT_WEIGHTS: ReadonlyArray<readonly [end: number, weight: number]> = [
   [0x0530, 0.34], // Cyrillic
   [0x0590, 1.1], // Armenian
   [0x0600, 0.55], // Hebrew
-  [0x0900, 0.45], // Arabic script (Urdu runs higher than Arabic)
+  [0x0900, 0.45], // Arabic script (Urdu runs higher than Arabic); Syriac, Thaana, N'Ko, Samaritan and Arabic Extended not measured
   [0x0980, 0.75], // Devanagari
   [0x0a00, 1.05], // Bengali
   [0x0b80, 1.1], // Gurmukhi, Gujarati, Odia: not measured
