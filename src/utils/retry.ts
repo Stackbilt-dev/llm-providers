@@ -6,7 +6,7 @@
 import type { RetryConfig } from '../types.js';
 import type { Logger } from './logger.js';
 import { noopLogger } from './logger.js';
-import { LLMErrorFactory, LLMProviderError } from '../errors.js';
+import { CircuitBreakerOpenError, LLMErrorFactory, LLMProviderError } from '../errors.js';
 import { runAbortable } from './abort.js';
 
 export interface RetryAttemptResult<T> {
@@ -117,13 +117,28 @@ export class RetryManager {
       }
     }
 
+    // The provider said to stay away for longer than we wait, so a retry would only fail.
+    if (this.requestedDelay(error) > this.config.maxDelay) {
+      return false;
+    }
+
     return true;
+  }
+
+  /** The wait the provider asked for in ms, or 0. A local circuit breaker's estimate isn't one. */
+  private requestedDelay(error: Error): number {
+    return error instanceof LLMProviderError && !(error instanceof CircuitBreakerOpenError)
+      ? (error.retryAfterSec ?? 0) * 1000 : 0;
   }
 
   /**
    * Calculate delay before next retry attempt
    */
   private calculateDelay(attempt: number, error: Error): number {
+    return Math.max(this.backoffDelay(attempt, error), this.requestedDelay(error));
+  }
+
+  private backoffDelay(attempt: number, error: Error): number {
     // Use error-specific delay if available
     const errorDelay = LLMErrorFactory.getRetryDelay(error);
     if (errorDelay > 0) {

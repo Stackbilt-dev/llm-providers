@@ -13,6 +13,13 @@ export class LLMProviderError extends Error implements LLMError {
   statusCode?: number;
   rateLimited?: boolean;
   quotaExceeded?: boolean;
+  /**
+   * How many seconds the provider asked to wait before trying again, from an HTTP
+   * response's `Retry-After` header. Unset when it didn't say. Never set on errors from
+   * Workers AI itself, because the binding doesn't expose response headers. On
+   * `CircuitBreakerOpenError` it is this package's own estimate, for any provider.
+   */
+  retryAfterSec?: number;
 
   constructor(
     message: string,
@@ -340,6 +347,19 @@ interface ErrorResponseBody {
   };
 }
 
+/** Seconds from a `Retry-After` header: a number of seconds or an HTTP date. */
+function parseRetryAfter(value: string | null | undefined): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isFinite(seconds) ? seconds : undefined;
+  }
+  // Date.parse accepts far more than HTTP dates, which all start with a day name.
+  const time = /^[A-Za-z]{3,9},? /.test(text) ? Date.parse(text) : NaN;
+  return Number.isNaN(time) ? undefined : Math.max(0, Math.ceil((time - Date.now()) / 1000));
+}
+
 export class LLMErrorFactory {
   static fromHttpResponse(
     provider: string,
@@ -413,7 +433,10 @@ export class LLMErrorFactory {
       responseBody = { message: 'Failed to parse error response' };
     }
 
-    return this.fromHttpResponse(provider, response.status, responseBody);
+    const error = this.fromHttpResponse(provider, response.status, responseBody);
+    const retryAfterSec = parseRetryAfter(response.headers?.get('retry-after'));
+    if (retryAfterSec !== undefined) error.retryAfterSec = retryAfterSec;
+    return error;
   }
 
   /**

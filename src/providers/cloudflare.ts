@@ -296,14 +296,14 @@ export class CloudflareProvider extends BaseProvider {
         return this.formatResponse(result as WorkersAIResult, model, request, Date.now() - startTime);
       }, options, request);
 
-      this.updateMetrics(response.responseTime, true, response.usage?.cost || 0);
+      this.updateMetrics(response.responseTime - this.queueTime(response), true, response.usage?.cost || 0);
       this.logRequest(request, response);
 
       return response;
     } catch (error) {
       if (error instanceof RequestAbortedError) throw error;
       const responseTime = Date.now() - startTime;
-      this.updateMetrics(responseTime, false);
+      this.updateMetrics(responseTime - this.queueTime(error), false);
       this.logRequest(request, undefined, error as Error);
       throw error;
     }

@@ -57,6 +57,7 @@ import { getStreamFinishReason, getStreamUsage, type StreamFinishReason } from '
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
 import { hasAbandonedCall, onAbandonedCall, requestSignal, throwIfAborted, waitUnlessAborted } from './utils/abort.js';
+import { assertMaxConcurrentCalls } from './utils/concurrency.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -218,6 +219,13 @@ interface FallbackDecision {
 function assertRoutingHintMinConfidence(value: number | undefined): void {
   if (value !== undefined && (!Number.isFinite(value) || value < 0 || value > 1)) {
     throw new ConfigurationError('factory', 'routingHintMinConfidence must be between 0 and 1');
+  }
+}
+
+/** Checked before any provider is built: a bad value would otherwise only drop that provider. */
+function assertProviderConcurrency(config: Partial<ProviderFactoryConfig>): void {
+  for (const name of ['openai', 'anthropic', 'cloudflare', 'cerebras', 'groq', 'nvidia'] as const) {
+    assertMaxConcurrentCalls(config[name]?.maxConcurrentCalls, name);
   }
 }
 
@@ -579,6 +587,7 @@ export class LLMProviderFactory {
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
     assertRoutingHintMinConfidence(config.routingHintMinConfidence);
     assertContextWindowPinCheck(config.contextWindowPinCheck);
+    assertProviderConcurrency(config);
     this.config = config;
     this.logger = config.logger ?? noopLogger;
     this.hooks = guardHooks(config.hooks ?? noopHooks,
@@ -2258,6 +2267,7 @@ export class LLMProviderFactory {
     assertCloudflareDefaultMaxTokens(config.cloudflare?.defaultMaxTokens);
     assertRoutingHintMinConfidence(config.routingHintMinConfidence);
     assertContextWindowPinCheck(config.contextWindowPinCheck);
+    assertProviderConcurrency(config);
     this.config = { ...this.config, ...config };
 
     if ('resilienceContext' in config || 'stateScope' in config) {
