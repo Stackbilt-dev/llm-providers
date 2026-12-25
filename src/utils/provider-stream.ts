@@ -59,6 +59,8 @@ export interface ProviderStreamOptions {
   signal?: AbortSignal;
   /** Whether aborting `open`'s signal is known to stop the provider call. */
   cancelsCall?: boolean;
+  /** Waits until the call may be made. No deadline runs meanwhile. `signal` aborts if the stream ends first. */
+  admit?(signal: AbortSignal): Promise<void>;
   onError?(error: unknown): void;
   onFinish?(outcome: 'success' | 'error' | 'cancelled', error?: unknown): void;
   mapError?(error: unknown): unknown;
@@ -71,6 +73,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   const abort = new AbortController();
   let reader: ReadableStreamDefaultReader<unknown> | undefined;
   let opening: Promise<void> | undefined;
+  let sent = false;
   let events: StreamEvent[] = [];
   let eof = false;
   let terminal = false;
@@ -120,7 +123,7 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
   };
 
   const onAbort = () => finish(new RequestAbortedError(options.provider, {
-    cancelled: opening === undefined || options.cancelsCall === true, reason: options.signal?.reason,
+    cancelled: !sent || options.cancelsCall === true, reason: options.signal?.reason,
   }));
 
   const stream = new ReadableStream<string>({
@@ -132,6 +135,11 @@ export function createProviderStream(options: ProviderStreamOptions): ReadableSt
         if (!opening && options.signal?.aborted) { onAbort(); return; }
         if (!opening) opening = (async () => {
           options.signal?.addEventListener('abort', onAbort, { once: true });
+          if (options.admit) {
+            await options.admit(abort.signal);
+            if (terminal) return;
+          }
+          sent = true;
           // Deadlines start when the request is actually sent (first demand), not at construction.
           if (options.timeoutMs && options.timeoutMs > 0) {
             timer = setTimeout(() => finish(new TimeoutError(options.provider,

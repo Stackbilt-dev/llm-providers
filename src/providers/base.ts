@@ -27,6 +27,7 @@ import { defaultResilienceContext } from '../utils/resilience-context.js';
 import { ConfigurationError, TimeoutError, InvalidRequestError, CfGatewayInvalidConfigError, RequestAbortedError, LLMErrorFactory } from '../errors.js';
 import { hasAbandonedCall, noteAbandonedCall, requestSignal, runAbortable, throwIfAborted } from '../utils/abort.js';
 import { assertInputTokenCount, isValidInputTokenCount } from '../utils/input-token-count.js';
+import { ConcurrencyLimiter, assertMaxConcurrentCalls } from '../utils/concurrency.js';
 
 /** Per-provider path suffix on the Cloudflare AI Gateway base URL. */
 export type CfGatewayProviderSuffix =
@@ -107,8 +108,10 @@ export abstract class BaseProvider implements LLMProvider {
   protected circuitBreaker: CircuitBreaker;
   protected costTracker: CostTracker;
   protected metrics: ProviderMetrics;
+  private limiter = new ConcurrencyLimiter(() => this.config.maxConcurrentCalls);
 
   constructor(config: ProviderConfig = {}) {
+    assertMaxConcurrentCalls(config.maxConcurrentCalls, 'provider');
     this.config = {
       timeout: config.timeout ?? 30000,
       maxRetries: config.maxRetries ?? 3,
@@ -253,7 +256,15 @@ export abstract class BaseProvider implements LLMProvider {
         }
       }
       : () => operation();
-    const execute = () => this.retryManager.execute(attempt, 'provider request', result => {
+    // One slot per attempt, so waits between retries don't hold one.
+    const limited = this.config.maxConcurrentCalls === undefined ? attempt : async () => {
+      const release = await this.limiter.acquire(signal, () => aborted(true));
+      try {
+        if (signal?.aborted) throw aborted(true); // No call was made yet.
+        return await attempt();
+      } finally { release(); }
+    };
+    const execute = () => this.retryManager.execute(limited, 'provider request', result => {
       try {
         options?.onAttempt?.({
           attempt: result.attempt,
@@ -276,18 +287,29 @@ export abstract class BaseProvider implements LLMProvider {
   protected createStream(options: ProviderStreamOptions): ReadableStream<string> {
     let execution: ReturnType<CircuitBreaker['beginExecution']> | undefined;
     let dispatched = false;
-    const startedAt = Date.now();
+    let finished = false;
+    let release: (() => void) | undefined;
+    let startedAt = Date.now();
     return createProviderStream({
       ...options,
       cancelsCall: this.abortStopsCall,
       bodyTimeoutMs: options.bodyTimeoutMs ?? this.config.streamBodyTimeout,
+      admit: this.config.maxConcurrentCalls === undefined ? undefined : async signal => {
+        const slot = await this.limiter.acquire(signal);
+        // The stream may have ended between getting the slot and this line.
+        if (finished) slot();
+        else release = slot;
+        startedAt = Date.now();
+      },
       open: async signal => {
         if (this.config.enableCircuitBreaker !== false) execution = this.getCircuitBreaker().beginExecution();
         dispatched = true;
         return options.open(signal);
       },
-      onFinish: (finished, error) => {
-        const outcome = error instanceof RequestAbortedError ? 'cancelled' : finished;
+      onFinish: (result, error) => {
+        finished = true;
+        release?.();
+        const outcome = error instanceof RequestAbortedError ? 'cancelled' : result;
         if (outcome === 'success') execution?.success();
         else if (outcome === 'error') execution?.failure(error);
         else execution?.cancel();
@@ -375,7 +397,9 @@ export abstract class BaseProvider implements LLMProvider {
    * Update provider configuration
    */
   updateConfig(config: Partial<ProviderConfig>): void {
+    assertMaxConcurrentCalls(config.maxConcurrentCalls, this.name);
     this.config = { ...this.config, ...config };
+    this.limiter.startWaiting();
     if (config.hooks) this.guardConfigHooks();
   }
 

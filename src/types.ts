@@ -497,6 +497,13 @@ export interface ProviderConfig {
   streamBodyTimeout?: number;
   maxRetries?: number;
   retryDelay?: number;
+  /**
+   * The most calls this client makes to the provider at once. More calls wait their turn,
+   * in order; the wait isn't part of `timeout`, but `LLMRequest.signal` ends it. A stream
+   * counts until it ends or is cancelled. Must be a positive safe integer; anything else
+   * throws `ConfigurationError`. Unset means no limit.
+   */
+  maxConcurrentCalls?: number;
   rateLimitRpm?: number;
   rateLimitRpd?: number;
   organization?: string;

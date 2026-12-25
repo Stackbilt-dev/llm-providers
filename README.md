@@ -847,6 +847,30 @@ const llm = new LLMProviders({
 - **Streams** are included when they time out or are aborted before any output. If usage was already reported, that is recorded instead. A stream that has started output settles as [managed streams](#factory-level-streaming) do.
 - **Not included:** HTTP providers, whose requests are aborted, calls that Workers AI itself failed or timed out, and `usage` on the final response, which covers only the call that answered. `analyzeImage` telemetry still reports the cost as unknown.
 
+### Limiting parallel calls
+
+`maxConcurrentCalls` caps how many calls a client makes to a provider at once. Further calls wait their turn, in order:
+
+```typescript
+const llm = new LLMProviders({
+  cloudflare: { ai: env.AI, maxConcurrentCalls: 4 },
+});
+const parts = await Promise.all(chunks.map(chunk => llm.generateResponse({ messages: [{ role: 'user', content: chunk }] })));
+```
+
+- **Off by default,** and set per provider. It applies to streaming and non-streaming calls, and each retry waits its turn too. No slot is held between retries or while a tool runs.
+- **Waiting has no time limit of its own.** It isn't part of `timeout`, but it does count in `responseTime` for non-streaming calls. Set `signal` to bound the whole request. An abort while waiting makes no call.
+- **A stream holds its slot until it ends or is cancelled.** Read it to the end or cancel it, or set `streamBodyTimeout`. With every slot held by a stream, a call that you await before reading on never starts.
+- **It is per client, not per account.** Workers and requests with their own clients don't share it, so it can't keep an account under Cloudflare's [rate limits](https://developers.cloudflare.com/workers-ai/platform/limits/). `updateConfig` on the client starts a new count when it rebuilds its providers.
+- **In a Worker, create the client inside the request** when you use this. With one client shared by several requests, a request that ends early may never give its slot back, and other requests would then wait forever.
+- **Abandoned Workers AI calls free their slot** as soon as they time out or are aborted, although they [may still be running](#abandoned-workers-ai-calls).
+
+### Waiting before a retry
+
+When an HTTP provider's error response has a `Retry-After` header, the error carries it as `retryAfterSec`, and non-streaming retries wait at least that long. If it asks for more than 30 seconds, the call isn't retried: it goes to the next provider at once, or fails with the error.
+
+Workers AI errors never have `retryAfterSec`, because the binding doesn't expose response headers. An out-of-capacity call (`CapacityExceededError`) is retried after about 1, 2 and 3 seconds by default.
+
 ## Error Handling
 
 Structured error classes for each failure mode:
@@ -866,6 +890,7 @@ try {
 } catch (error) {
   if (error instanceof RateLimitError) {
     // Automatic retry already attempted; consider switching providers
+    error.retryAfterSec; // the wait the provider asked for, if it said (never on Workers AI)
   } else if (error instanceof CircuitBreakerOpenError) {
     // Provider is temporarily disabled
   } else if (error instanceof AuthenticationError) {

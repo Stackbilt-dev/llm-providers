@@ -9,8 +9,11 @@ Upgrade notes:
 - **Recorded Workers AI spend can go up.** Calls that time out or are aborted while running now count, at an estimated cost, in cost analytics, `CreditLedger` budgets and rate limits, and a tool loop's `maxCostUSD`. Limits can be reached sooner. The figure is an estimate and can be too high or too low; the README says what it covers.
 - **Routing and tool loops can change as a result.** One timeout can trigger a `cost` fallback rule or lower Workers AI's ranking when a `CreditLedger` is used. A tool loop can throw `ToolLoopLimitError` after a turn whose retry succeeded, because the timed-out attempts count towards `maxCostUSD`.
 - **`quotaHook.record` is now called for these calls too,** with `abandoned: true`. It can be called several times for one request, once per attempt, and for requests that fail. Ignore records with `abandoned` to keep the old totals.
+- **Retries on HTTP providers now follow `Retry-After`.** When an error response has that header, a retry waits at least that long, up to 30 seconds each time, so a rate-limited call can take longer to fail or fall back. If it asks for more than 30 seconds, the call isn't retried. Before, the header was ignored. Workers AI calls are unaffected.
 
 ### Added
+- `maxConcurrentCalls` on a provider's config caps how many calls the client makes to it at once (#136). Further calls wait their turn, in order, and `signal` ends the wait. Off by default.
+- `retryAfterSec` on provider errors is the wait an HTTP provider asked for in `Retry-After` (#136). It is never set for Workers AI, whose binding doesn't expose response headers.
 - The cost of abandoned Workers AI calls is recorded (#136). A call given up on after its `timeout` or an abort may still run and be billed, but nothing was recorded for it before. Cost breakdowns show these calls separately as `abandonedRequests` and `abandonedCost`, and the new `onAbandonedCall` hook reports each one. HTTP providers are unaffected, because their requests are aborted.
 
 ## [1.31.0] — 2026-12-24
