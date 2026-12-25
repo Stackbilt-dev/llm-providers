@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+## [1.31.0] — 2026-12-24
+
+Upgrade note: a `contextWindowPinCheck` string other than `'input-and-output'`, such as `'true'`, now throws `ConfigurationError` from `new LLMProviders(...)` and `updateConfig`. Before, any string was ignored and left the check off. TypeScript already rejected these values. Nothing else changes unless you use the new features.
+
 ### Added
 - `estimateTokens(text | messages)` estimates tokens without a tokenizer or a call, and gives a cautious upper bound (#136). It is much closer than four characters per token for JSON and non-Latin scripts; the README has the measured error and the languages covered. Context-window checks and cost estimates are unchanged; pass the result as `inputTokenCount` to have them use it.
 - `checkModelLimits(model, request, options?)` compares a request's input plus its output limit with a model's context window, without a call (#136). It returns both counts and where they came from, whether they fit, and the largest `maxTokens` that would.
