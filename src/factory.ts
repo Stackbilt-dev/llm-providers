@@ -56,7 +56,7 @@ import type { ProviderCostBreakdownEntry } from './utils/cost-tracker.js';
 import { getStreamFinishReason, getStreamUsage, type StreamFinishReason } from './utils/stream-usage.js';
 import { deriveResponseCacheKey, isCachedResponse, snapshotCacheableRequest } from './utils/response-cache.js';
 import { copyWithFields, materializeAccessors, snapshotCache, snapshotRequest } from './utils/request-scope.js';
-import { hasAbandonedCall, requestSignal, throwIfAborted, waitUnlessAborted } from './utils/abort.js';
+import { hasAbandonedCall, onAbandonedCall, requestSignal, throwIfAborted, waitUnlessAborted } from './utils/abort.js';
 import type { CreditLedger } from './utils/credit-ledger.js';
 import { ResilienceContext, defaultResilienceContext } from './utils/resilience-context.js';
 import {
@@ -564,6 +564,8 @@ export class LLMProviderFactory {
   private providers: Map<string, LLMProvider> = new Map();
   private config: ProviderFactoryConfig;
   private costTracker: CostTracker;
+  /** Per tool-loop turn, the estimated cost of its abandoned calls. */
+  private abandonedSpend = new WeakMap<LLMRequest, { cost: number }>();
   private fallbackRules: FallbackRule[];
   private logger: Logger;
   /** False while the built-in default fallback rules are in use. */
@@ -648,6 +650,7 @@ export class LLMProviderFactory {
     request: LLMRequest,
     imageContext?: ImageAnalysisContext
   ): Promise<LLMResponse> {
+    const abandonedSpend = this.abandonedSpend.get(request);
     request = withResolvedModel(request);
     const signal = requestSignal(request, 'factory');
     throwIfAborted(signal, 'factory');
@@ -877,6 +880,7 @@ export class LLMProviderFactory {
             });
           },
         } : undefined;
+        this.recordAbandonedCalls(providerRequest, providerName, model, abandonedSpend);
         let response = executionOptions
           ? await provider.generateResponse(providerRequest, executionOptions)
           : await provider.generateResponse(providerRequest);
@@ -1204,6 +1208,7 @@ export class LLMProviderFactory {
         });
 
         const startTime = Date.now();
+        this.recordAbandonedCalls(providerRequest, providerName, model);
         const opened = await this.openStreamWithFirstChunk(provider, providerRequest, async usage => {
           if (usage) await this.settleStreamUsage(providerName, model, providerRequest, startTime, usage, 'error');
         });
@@ -1319,9 +1324,11 @@ export class LLMProviderFactory {
       // The tools sent on this turn. The caller may change them while it is in flight.
       const sentTools = iterationRequest.tools;
       const allowedToolNames = sentTools ? new Set(sentTools.map(tool => tool.function.name)) : undefined;
+      const abandoned = { cost: 0 };
+      this.abandonedSpend.set(iterationRequest, abandoned);
       const response = await this.generateResponse(iterationRequest);
       lastResponseCost = response.usage.cost;
-      cumulativeCost += lastResponseCost;
+      cumulativeCost += lastResponseCost + abandoned.cost;
 
       if (opts.maxCostUSD !== undefined && cumulativeCost > opts.maxCostUSD) {
         throw new ToolLoopLimitError(
@@ -2532,6 +2539,28 @@ export class LLMProviderFactory {
     }
 
     return estimatedCost;
+  }
+
+  /** Account for each call made for `request` that is given up on but may still be billed. */
+  private recordAbandonedCalls(
+    request: LLMRequest, provider: string, model: string, spend?: { cost: number }
+  ): void {
+    onAbandonedCall(request, usage => {
+      if (spend) spend.cost += usage.cost;
+      try {
+        if (this.config.costOptimization || this.config.ledger) this.costTracker.recordAbandoned(provider, usage, model);
+      } catch (error) {
+        this.logger.warn(`[LLMProviderFactory] Could not record an abandoned call for ${provider}:`, (error as Error).message);
+      }
+      this.hooks.onAbandonedCall?.({
+        provider, model, requestId: request.requestId, tenantId: request.tenantId, usage, timestamp: Date.now(),
+      });
+      this.recordQuotaInput({
+        tenantId: request.tenantId, provider, model, actualCost: usage.cost,
+        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, metadata: request.metadata,
+        abandoned: true,
+      });
+    });
   }
 
   private recordQuota(providerName: string, response: LLMResponse, request: LLMRequest): void {

@@ -1,4 +1,5 @@
 import { ConfigurationError, RequestAbortedError, TimeoutError } from '../errors.js';
+import type { TokenUsage } from '../types.js';
 
 /** The request's `signal`, checked so an unusable value fails before any call. */
 export function requestSignal(request: { signal?: unknown }, provider: string): AbortSignal | undefined {
@@ -22,6 +23,18 @@ export function noteAbandonedCall(request: object, error: unknown): void {
 
 export function hasAbandonedCall(request: object): boolean {
   return abandonedCalls.has(request);
+}
+
+const abandonedCallListeners = new WeakMap<object, (usage: TokenUsage) => void>();
+
+/** Hear about each call made for this request object that is given up on but may still run and be billed. */
+export function onAbandonedCall(request: object, listener: (usage: TokenUsage) => void): void {
+  abandonedCallListeners.set(request, listener);
+}
+
+/** Report one such call, with its estimated usage. */
+export function reportAbandonedCall(request: object, usage: TokenUsage): void {
+  abandonedCallListeners.get(request)?.(usage);
 }
 
 export function throwIfAborted(signal: AbortSignal | undefined, provider: string): void {
