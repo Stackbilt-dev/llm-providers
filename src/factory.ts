@@ -159,7 +159,8 @@ export interface ProviderFactoryConfig {
    * skips a pinned model.
    *
    * `true` counts the input only. `'input-and-output'` also counts the output limit in
-   * effect, for the pinned model and for every provider it may fall back to: the
+   * effect, for the pinned model and, when that is too small, for every provider the
+   * request may go to instead (not when the pinned model fits but its call fails): the
    * request's `maxTokens`, else `CloudflareConfig.defaultMaxTokens` (Workers AI), else
    * the model's documented default. With `contextWindowModelSwitch`, a fallback
    * provider then switches to a larger model when its planned one can't hold both. Any
