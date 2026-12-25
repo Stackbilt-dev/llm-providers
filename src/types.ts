@@ -758,6 +758,11 @@ export interface QuotaRecordInput {
   inputTokens?: number;
   outputTokens?: number;
   metadata?: Record<string, unknown>;
+  /**
+   * Set when the call was given up on (a timeout or an abort) but may still run and be
+   * billed. `actualCost` and the token counts are then estimates, not reported usage.
+   */
+  abandoned?: true;
 }
 
 export interface QuotaHook {

@@ -3,7 +3,7 @@
  * Tracks and optimizes LLM usage costs across providers
  */
 
-import type { LLMRequest, LLMResponse, CostConfig, ModelCapabilities } from '../types.js';
+import type { LLMRequest, LLMResponse, CostConfig, ModelCapabilities, TokenUsage } from '../types.js';
 import type { Logger } from './logger.js';
 import { noopLogger } from './logger.js';
 import { isValidInputTokenCount } from './input-token-count.js';
@@ -15,6 +15,10 @@ export interface ProviderCostEntry {
   inputTokens: number;
   outputTokens: number;
   lastRecordedAt: number;
+  /** Calls given up on that may still run and be billed. Already part of `requestCount`. Absent when none. */
+  abandonedRequests?: number;
+  /** Their estimated cost. Already part of `totalCost`. Absent when none. */
+  abandonedCost?: number;
 }
 
 export interface ProviderCostBreakdownEntry extends ProviderCostEntry {
@@ -97,6 +101,17 @@ export class CostTracker {
 
     // Check cost alerts
     this.checkCostAlerts(provider);
+  }
+
+  /**
+   * Record the estimated usage of a call that was given up on but may still run and be
+   * billed. It counts like any other call, and is also totalled separately.
+   */
+  recordAbandoned(provider: string, usage: TokenUsage, model: string = 'unknown'): void {
+    this.record(provider, usage.cost, usage.inputTokens, usage.outputTokens, model);
+    const entry = this.providers.get(provider)!;
+    entry.abandonedRequests = (entry.abandonedRequests ?? 0) + 1;
+    entry.abandonedCost = (entry.abandonedCost ?? 0) + usage.cost;
   }
 
   /**

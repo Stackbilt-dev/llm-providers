@@ -86,6 +86,17 @@ export interface FallbackEvent {
   timestamp: number;
 }
 
+/** A call that was given up on (a timeout or an abort) but may still run and be billed. */
+export interface AbandonedCallEvent {
+  provider: string;
+  model: string;
+  requestId?: string;
+  tenantId?: string;
+  /** Estimated from the text sent and the output limit; it can be too high or too low. The real usage is never known. */
+  usage: TokenUsage;
+  timestamp: number;
+}
+
 export interface CircuitStateChangeEvent {
   provider: string;
   fromState: CircuitBreakerState['state'];
@@ -216,6 +227,8 @@ export interface ObservabilityHooks {
   onRequestError?(event: RequestErrorEvent): void;
   onRetry?(event: RetryEvent): void;
   onFallback?(event: FallbackEvent): void;
+  /** Once per abandoned call, so more than once for a request whose retries also time out. */
+  onAbandonedCall?(event: AbandonedCallEvent): void;
   onCircuitStateChange?(event: CircuitStateChangeEvent): void;
   onQuotaExhausted?(event: QuotaExhaustedEvent): void;
   onBudgetThreshold?(event: BudgetThresholdEvent): void;
@@ -232,7 +245,7 @@ export const noopHooks: ObservabilityHooks = {};
 
 const HOOK_METHODS = [
   'onRequestStart', 'onRequestEnd', 'onCache', 'onRequestError',
-  'onRetry', 'onFallback', 'onCircuitStateChange',
+  'onRetry', 'onFallback', 'onAbandonedCall', 'onCircuitStateChange',
   'onQuotaExhausted', 'onBudgetThreshold', 'onQuotaCheck',
   'onQuotaDenied', 'onProviderBalance', 'onSchemaDrift',
   'onImageAnalysisAttempt', 'onImageAnalysisComplete',

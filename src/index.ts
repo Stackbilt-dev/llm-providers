@@ -234,6 +234,7 @@ export type {
   RequestErrorEvent,
   RetryEvent,
   FallbackEvent,
+  AbandonedCallEvent,
   CircuitStateChangeEvent,
   QuotaExhaustedEvent,
   BudgetThresholdEvent,

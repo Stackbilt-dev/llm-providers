@@ -191,7 +191,7 @@ const llm = LLMProviders.fromEnv(env, {
 
 Since 1.27.0, non-streaming Workers AI binding calls also use `BaseProvider`'s default `timeout` of 30,000 ms, so calls without an explicit deadline are limited to 30 seconds per attempt (before 1.27.0 they had no limit). The deadline applies per attempt, not to the whole operation: `TimeoutError` is retryable, and the default of three retries means one logical request can take four attempts plus backoff. Timeouts count as circuit-breaker failures; after three failures, a pinned slow model with `allowFallback: false` raises `CircuitBreakerOpenError`. The factory may also fall back to another provider after a `TIMEOUT`.
 
-For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. A timed-out call stops being awaited but may continue running alongside retries and may still incur charges, so its `TimeoutError` has `cancelled: false`. For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
+For Workers AI, `timeout: 0` or a negative value disables the deadline. HTTP providers treat `timeout: 0` as their 30-second default. A timed-out call stops being awaited but may continue running alongside retries and may still incur charges, so its `TimeoutError` has `cancelled: false` and its [estimated cost is recorded](#abandoned-workers-ai-calls). For long generations, raise `timeout`, lower `maxRetries`, or use streaming.
 
 ### Cloudflare Workers AI output limits
 
@@ -814,11 +814,38 @@ try {
 ```
 
 - **Leave room for fallback.** Another provider is tried only after every attempt at the first one has failed, so all of them, plus the waits between, must fit well inside the deadline. With the defaults (`timeout` 30 seconds, `maxRetries` 3) a provider that hangs uses up any short deadline: it is never replaced, and its circuit breaker sees no failure. Lower both, as above.
-- **What it covers:** quota checks, response-cache lookups, provider calls, waits between retries, fallbacks, and streams, including one already being read. It works on `generateResponse`, both streaming methods, `generateResponseWithTools`, `classify`, `analyzeImage` and providers called directly. An aborted request is never retried or sent to another provider, and doesn't count against the provider's circuit breaker or metrics.
+- **What it covers:** quota checks, response-cache lookups, provider calls, waits between retries, fallbacks, and streams, including one already being read. It works on `generateResponse`, both streaming methods, `generateResponseWithTools`, `classify`, `analyzeImage` and providers called directly. An aborted request is never retried or sent to another provider, and doesn't count against the provider's circuit breaker or its request and error metrics.
 - **What stops:** HTTP requests are aborted. On Workers AI the signal is passed to `env.AI.run()`, also when an attempt times out. The binding accepts one, but Cloudflare doesn't document that it stops the run or its billing, so the error says `cancelled: false`. It also says so when an earlier Workers AI attempt at the same request timed out and may still be running.
-- **Accounting:** an aborted non-streaming call records no usage or quota, because the provider reported none. An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`. The abort doesn't wait for `quotaHook.record`, but `completion` does. If the signal aborts after the end of the stream has been read, while usage is still being recorded, the stream closes normally.
+- **Accounting:** an aborted HTTP call that hadn't answered records no usage or quota, because the provider reported none. An abandoned Workers AI call is recorded as an estimate, see [abandoned calls](#abandoned-workers-ai-calls). An aborted stream that has started output settles like a cancelled one: `completion` resolves with `outcome: 'cancelled'`. The abort doesn't wait for `quotaHook.record`, but `completion` does. If the signal aborts after the end of the stream has been read, while usage is still being recorded, the stream closes normally.
 - **Tool loops:** the signal is checked before each turn and each tool. A tool that is already running isn't interrupted; pass it the signal yourself. `ToolLoopOptions.abortSignal` still works as before: it is checked between steps and throws `ToolLoopAbortedError`.
 - `signal` isn't part of the model input or the response cache key.
+
+### Abandoned Workers AI calls
+
+When a Workers AI call passes its `timeout`, or you abort it, this package stops waiting, but the call may still run and be billed. Its real usage is never reported, so an estimate is recorded at catalog rates, for:
+
+- **Input:** your `inputTokenCount`, or else the text of the messages, tool results, system prompt and tool definitions, at four characters per token. Images and response schemas aren't counted.
+- **Output:** the whole output limit: `maxTokens`, then `defaultMaxTokens`, then the model's documented default (512 for images on Llama 3.2 Vision). For a model with no documented default, such as the GLM and Kimi models, it is a guess of 1000 tokens.
+
+The estimate can be too high or too low. It is too high when the answer would have been shorter than the limit, or the call did stop. It can be too low for images, for text that isn't English, and for long answers from a model with no documented default. Set `maxTokens` and `inputTokenCount` for a closer figure. It can also differ from the figure `quotaHook.check` was given, which leaves out the system prompt, tools and tool results.
+
+- **Where it counts:** cost analytics, `CreditLedger` spend, budgets and rate limits, `quotaHook.record`, a tool loop's `maxCostUSD`, and the Cloudflare provider's `getMetrics().totalCost`.
+- **How to tell it apart:** `quotaHook.record` gets `abandoned: true`, and cost breakdowns have `abandonedRequests` and `abandonedCost`, already included in the totals. The `CreditLedger` doesn't separate it. The `onAbandonedCall` hook fires for each one, with the estimated `usage`:
+
+```typescript
+const llm = new LLMProviders({
+  cloudflare: { ai: env.AI, timeout: 8_000 },
+  hooks: {
+    onAbandonedCall: ({ provider, model, usage }) => console.warn('may still be billed', provider, model, usage.cost),
+  },
+});
+```
+
+- **It can change routing.** The estimate is recorded before a fallback is chosen, so one timeout can push spend past a `cost` fallback rule's `threshold` and send that same request to the rule's provider. With a `CreditLedger`, it also raises Workers AI's budget use, which can lower its ranking or, at a rate limit, skip it.
+- **It can end a tool loop.** `maxCostUSD` is checked after each turn, and the turn's abandoned attempts count. If they take the total over the cap, the loop throws `ToolLoopLimitError` even when a retry succeeded, so a final answer can be lost. Attempts within one turn can exceed the cap before it is checked. `cumulativeCost`, in `onIteration` and the response `metadata`, includes these estimates.
+- **Each attempt counts.** With the default three retries, a request that keeps timing out records four estimates. Lower `maxRetries` or `maxTokens` if that is too much.
+- **Streams** are included when they time out or are aborted before any output. If usage was already reported, that is recorded instead. A stream that has started output settles as [managed streams](#factory-level-streaming) do.
+- **Not included:** HTTP providers, whose requests are aborted, calls that Workers AI itself failed or timed out, and `usage` on the final response, which covers only the call that answered. `analyzeImage` telemetry still reports the cost as unknown.
 
 ## Error Handling
 
@@ -893,7 +920,7 @@ const result = await completion; // { outcome, finishReason?, emittedChars, usag
 
 `provider` and `model` name what served the stream, so streamed output can be checked against an allowlist the same way as `generateResponse()` results.
 
-Do not await `completion` before consuming or cancelling the stream. Reported partial usage survives errors and cancellation; otherwise factory accounting retains the preflight cost estimate and marks it estimated. A stream that fails before producing output is charged only for usage the provider actually reported; estimates are not recorded, and the fallback provider that serves the request records its own usage. Quota recording is awaited. A settlement failure rejects `completion` (and is logged) but never errors text that was already delivered, so legacy `generateResponseStream()` callers are unaffected by a ledger outage; a settlement failure before output does not block fallback. For factory streams (managed or `generateResponseStream()`), `onRequestEnd` includes `outcome` and fires on success, error and cancellation once output has started; a provider that fails before output emits it only if it reported real usage, otherwise only `onRequestError`. Filter on `outcome === 'success'` to count successes. Streams are demand-driven, so a stream dropped without being read to the end or cancelled is never settled; cancellation leaves breaker health unchanged.
+Do not await `completion` before consuming or cancelling the stream. Reported partial usage survives errors and cancellation; otherwise factory accounting retains the preflight cost estimate and marks it estimated. A stream that fails before producing output is charged only for usage the provider actually reported, and the fallback provider that serves the request records its own usage. The exception is a Workers AI stream that timed out or was aborted, which is [recorded as an estimate](#abandoned-workers-ai-calls). Quota recording is awaited, except for that estimate. A settlement failure rejects `completion` (and is logged) but never errors text that was already delivered, so legacy `generateResponseStream()` callers are unaffected by a ledger outage; a settlement failure before output does not block fallback. For factory streams (managed or `generateResponseStream()`), `onRequestEnd` includes `outcome` and fires on success, error and cancellation once output has started; a provider that fails before output emits it only if it reported real usage, otherwise only `onRequestError`. Filter on `outcome === 'success'` to count successes. Streams are demand-driven, so a stream dropped without being read to the end or cancelled is never settled; cancellation leaves breaker health unchanged.
 
 ```typescript
 const stream = await llm.generateResponseStream({

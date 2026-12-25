@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Versions use [Se
 
 ## [Unreleased]
 
+Upgrade notes:
+- **Recorded Workers AI spend can go up.** Calls that time out or are aborted while running now count, at an estimated cost, in cost analytics, `CreditLedger` budgets and rate limits, and a tool loop's `maxCostUSD`. Limits can be reached sooner. The figure is an estimate and can be too high or too low; the README says what it covers.
+- **Routing and tool loops can change as a result.** One timeout can trigger a `cost` fallback rule or lower Workers AI's ranking when a `CreditLedger` is used. A tool loop can throw `ToolLoopLimitError` after a turn whose retry succeeded, because the timed-out attempts count towards `maxCostUSD`.
+- **`quotaHook.record` is now called for these calls too,** with `abandoned: true`. It can be called several times for one request, once per attempt, and for requests that fail. Ignore records with `abandoned` to keep the old totals.
+
+### Added
+- The cost of abandoned Workers AI calls is recorded (#136). A call given up on after its `timeout` or an abort may still run and be billed, but nothing was recorded for it before. Cost breakdowns show these calls separately as `abandonedRequests` and `abandonedCost`, and the new `onAbandonedCall` hook reports each one. HTTP providers are unaffected, because their requests are aborted.
+
 ## [1.31.0] — 2026-12-24
 
 Upgrade notes:

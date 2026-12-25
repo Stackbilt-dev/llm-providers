@@ -27,7 +27,7 @@ import {
   TimeoutError
 } from '../errors.js';
 import { mapWorkersAIError } from './cloudflare-errors.js';
-import { getProviderDefaultModel } from '../model-catalog.js';
+import { estimateRequestInputTokens, getProviderDefaultModel } from '../model-catalog.js';
 import { copyWithFields } from '../utils/request-scope.js';
 import { cloudflareStructuredOutputFormat } from './cloudflare-structured-output.js';
 import { validateSchema, type SchemaField } from '../utils/schema-validator.js';
@@ -41,6 +41,7 @@ import {
   LLAMA_VISION_RAW_MODELS,
 } from './cloudflare-output-limits.js';
 import { isValidInputTokenCount } from '../utils/input-token-count.js';
+import { reportAbandonedCall } from '../utils/abort.js';
 import {
   cloudflareReasoningEffortCapability,
   resolveCloudflareReasoningEffort,
@@ -833,39 +834,82 @@ export class CloudflareProvider extends BaseProvider {
     };
 
     // Typed here, so the retry policy and the circuit breaker see the typed error too.
+    let running = true;
     const operation = (async () => {
       try {
         return await (runOptions ? ai.run(model, input, runOptions) : ai.run(model, input));
       } catch (error) {
         throw mapWorkersAIError(error, model);
+      } finally {
+        running = false;
       }
     })();
+    // The stream lifecycle has its own deadlines, and reports its own abandoned calls.
+    if (executionOptions.enforceTimeout === false) return operation;
+
+    // Giving up abandons the wait, not the call: without a caller signal nothing asks the
+    // binding to stop, and with one Cloudflare doesn't document that it does.
+    const abandon = () => {
+      if (!running) return;
+      running = false;
+      this.recordAbandonedCall(request);
+    };
+    const { signal } = executionOptions;
+    signal?.addEventListener('abort', abandon, { once: true });
+
     const timeoutMs = this.config.timeout;
     const maxTimeout = 2_147_483_647;
-    if (
-      executionOptions.enforceTimeout === false ||
-      timeoutMs === undefined ||
-      !Number.isFinite(timeoutMs) ||
-      timeoutMs <= 0 ||
-      timeoutMs > maxTimeout
-    ) {
-      return operation;
-    }
-
+    const pending: Promise<unknown>[] = [operation];
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new TimeoutError(
-        this.name,
-        `Request timeout after ${timeoutMs}ms`,
-        false
-      )), timeoutMs);
-    });
-
-    // A timeout abandons the wait. Without a caller signal nothing asks the binding
-    // to stop, so the underlying call may continue running.
-    return Promise.race([operation, timeoutPromise]).finally(() => {
+    if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= maxTimeout) {
+      pending.push(new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          abandon();
+          reject(new TimeoutError(this.name, `Request timeout after ${timeoutMs}ms`, false));
+        }, timeoutMs);
+      }));
+    }
+    return Promise.race(pending).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', abandon);
     });
+  }
+
+  /**
+   * Count a call that was given up on but may still run and be billed. Nothing reports
+   * its usage, so it is estimated from what was sent. That is more than `estimateCost`
+   * counts: this figure is recorded as spend, not only compared before a call.
+   * `counted` is any cost the metrics already include for this call.
+   */
+  private recordAbandonedCall(request: LLMRequest, counted = 0): void {
+    try {
+      const model = request.model || this.getRecommendedModel(request);
+      const inputTokens = this.estimateSentInputTokens(request);
+      const outputTokens = this.estimateOutputLimit(request, model);
+      const cost = this.calculateCost(inputTokens, outputTokens, model);
+      this.metrics.totalCost += cost - counted;
+      reportAbandonedCall(request, {
+        inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, cost,
+        costProvenance: 'catalog_estimate', tokenProvenance: 'estimated',
+      });
+    } catch (error) {
+      // Accounting must not replace the timeout or abort the caller is owed.
+      this.logger.warn('[CloudflareProvider] Could not record an abandoned call:', (error as Error).message);
+    }
+  }
+
+  /** The caller's count, or the text of the messages, system prompt and tools at four characters per token. */
+  private estimateSentInputTokens(request: LLMRequest): number {
+    const tokens = estimateRequestInputTokens(request);
+    if (isValidInputTokenCount(request.inputTokenCount) || !request.tools?.length) return tokens;
+    return tokens + Math.ceil(JSON.stringify(request.tools).length / 4);
+  }
+
+  /** The output limit the call ran with, or 1000 for a model that documents no default. */
+  private estimateOutputLimit(request: LLMRequest, model: string): number {
+    const visionRaw = LLAMA_VISION_RAW_MODELS.has(model) && (request.images?.length ?? 0) > 0;
+    return request.maxTokens || this.defaultMaxTokens
+      || (visionRaw ? LLAMA_VISION_RAW_MAX_TOKENS : this.getModelCapabilities()[model]?.defaultMaxTokens) || 1000;
   }
 
   private buildRunOptions(request: LLMRequest, signal?: AbortSignal): CloudflareRunOptions | undefined {
@@ -1706,6 +1750,13 @@ export class CloudflareProvider extends BaseProvider {
       },
       usage: () => finalUsage ?? this.extractUsage({}, model, request, streamedChars),
       mapError: error => mapWorkersAIError(error, model),
+      onFinish: (outcome, error) => {
+        const abandoned = (error instanceof TimeoutError || error instanceof RequestAbortedError) && error.cancelled === false;
+        // Once there is output or reported usage, the stream's own usage is what gets recorded.
+        if (!abandoned || streamedChars > 0 || finalUsage?.tokenProvenance === 'provider_reported') return;
+        this.recordAbandonedCall(request, outcome === 'error'
+          ? this.extractUsage({}, model, request, streamedChars).cost : 0);
+      },
       onError: error => {
         if (error instanceof SchemaDriftError) this.config.hooks?.onSchemaDrift?.({
           provider: this.name, model: request.model, requestId: request.requestId,
